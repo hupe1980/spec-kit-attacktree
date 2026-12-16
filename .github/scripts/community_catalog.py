@@ -29,7 +29,7 @@ FEATURES = """- Builds a feature attack tree (`attack-tree.yaml`) from `spec.md`
 - Deterministic gap checks A1–A18 (goal → path → control → requirement → task → verification), SARIF for code scanning, and a GitHub Action
 - Evidence-based convergence: verdicts record commit, working-tree state, and evidence digest; `record` stores scanner, attack-simulation, and CI runs as evidence"""
 
-TESTING = """The release workflow runs the test suite (Linux and Windows, Python 3.9–3.13), builds the archive, installs it with the Spec Kit CLI from the download URL into a fresh `specify init` project, and runs the installed engine against the shipped example."""
+TESTING = """CI runs the test suite on Linux and Windows (Python 3.9, 3.11, 3.13); the release workflow reruns it, builds the archive, installs it with the Spec Kit CLI from the download URL into a fresh `specify init` project, and runs the installed engine against the shipped example."""
 
 EXAMPLE = """```bash
 specify extension add attacktree
@@ -144,7 +144,7 @@ def cmd_issue_body(args: argparse.Namespace) -> int:
         ("Testing Details", TESTING), ("Example Usage", EXAMPLE),
         ("Proposed Catalog Entry", "```json\n" + json.dumps({e["id"]: proposed_entry(e, args.sha256)}, indent=2,
                                                              ensure_ascii=False) + "\n```"),
-        ("Additional Context", f"Update from the release workflow. Release notes: {REPO}/releases/tag/v{e['version']}; "
+        ("Additional Context", f"Version update. Release notes: {REPO}/releases/tag/v{e['version']}; "
                                f"changes: {e.get('changelog', REPO)}. Manifest version {manifest['extension']['version']}."),
         ("SHA-256", args.sha256),
     ]
