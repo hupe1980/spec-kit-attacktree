@@ -27,10 +27,10 @@ A threat list says what can go wrong. An [attack tree](https://hupe1980.github.i
 ## Install
 
 ```bash
-specify extension add attacktree --from https://github.com/hupe1980/spec-kit-attacktree/archive/refs/tags/v0.1.0.zip
+specify extension add attacktree --from https://github.com/hupe1980/spec-kit-attacktree/archive/refs/tags/v0.2.0.zip
 ```
 
-Requires Spec Kit 1.0 or later and Python 3.11 or later with PyYAML, or [uv](https://docs.astral.sh/uv/). It works with every agent Spec Kit supports. Other install sources, the companion preset, and the workflow are covered in [Installation](https://hupe1980.github.io/spec-kit-attacktree/docs/installation/).
+Requires Spec Kit 1.0 or later and Python 3.9 or later with PyYAML 6, or [uv](https://docs.astral.sh/uv/), which fetches both. Schema validation is built in; nothing else is installed. `scripts/bash/attacktree.sh doctor` says which interpreter the engine will use. It works with every agent Spec Kit supports. Other install sources, the companion preset, and the workflow are covered in [Installation](https://hupe1980.github.io/spec-kit-attacktree/docs/installation/).
 
 ## Use
 
@@ -38,8 +38,22 @@ Requires Spec Kit 1.0 or later and Python 3.11 or later with PyYAML, or [uv](htt
 |---|---|---|
 | `/speckit-specify` | `/speckit-attacktree-model` | `attack-tree.yaml`, `attack-tree.md`, and `CR-###` requirements in `spec.md` |
 | `/speckit-plan` | `/speckit-attacktree-model --from-plan`, then `/speckit-attacktree-simulate` | attacks tied to real files; residual risk, choke points, a control roadmap |
-| `/speckit-tasks` | `/speckit-attacktree-check` | 16 deterministic checks plus semantic review; Markdown, JSON, or SARIF |
+| `/speckit-tasks` | `/speckit-attacktree-check` | 18 deterministic checks plus semantic review; Markdown, JSON, or SARIF |
 | `/speckit-implement` | `/speckit-attacktree-converge` | verdicts from evidence, verified controls, remediation tasks |
+
+The engine picks the feature the way Spec Kit does: `--feature-dir`, `SPECIFY_FEATURE_DIRECTORY`, `.specify/feature.json`, `SPECIFY_FEATURE`, the branch name, then the newest spec.
+
+Exit codes are stable for scripts and CI:
+
+| Code | `check` | `simulate` | `converge-apply` |
+|---|---|---|---|
+| 0 | nothing above MEDIUM | no goal at blocking risk | converged |
+| 1 | HIGH (or MEDIUM with `--strict`) | a goal at blocking risk | not converged |
+| 2 | CRITICAL | | |
+| 3 | | | `PENDING CI`: only `ci` requirements wait for their CI run |
+| 69 | the wrapper found no Python with PyYAML | | |
+
+Evidence for a control requirement is a test tied to it by the qualified marker `<feature-dir>/CR-###` or named in its task, or a recorded run (`attacktree.sh record --requirement CR-### -- <command>`) for requirements with `method: scan`, `simulation`, or `ci`. Every verdict records the commit and whether the working tree was modified. See [Verification](https://hupe1980.github.io/spec-kit-attacktree/docs/evidence/).
 
 Agents on Spec Kit's dotted style spell the commands `/speckit.attacktree.model`. All seven lifecycle hooks are optional.
 
@@ -56,7 +70,7 @@ The [quickstart](https://hupe1980.github.io/spec-kit-attacktree/docs/quickstart/
 The engine needs no LLM, so checks and simulation run in CI. The bundled action uploads findings to code scanning as SARIF and can fail while a goal stays at blocking risk:
 
 ```yaml
-- uses: hupe1980/spec-kit-attacktree@v0.1.0
+- uses: hupe1980/spec-kit-attacktree@v0.2.0
   with:
     feature-dir: specs/007-agent-assistant
     fail-on-blocking-goals: "true"
@@ -92,11 +106,12 @@ Every key is documented in [Configuration](https://hupe1980.github.io/spec-kit-a
 Issues and pull requests are welcome. Before opening a pull request:
 
 ```bash
-uv run --python 3.11 --with pytest --with pyyaml --with jsonschema pytest -q   # the engine and manifests
+uv run --python 3.9 --with pytest --with pyyaml pytest -q                      # the engine and manifests
+uv run --with pytest --with pyyaml --with jsonschema pytest -q                  # also cross-checks the built-in validator
 zola --root site check                                                         # the site, if you changed it
 ```
 
-Keep `CHANGELOG.md` current, and bump `extension.version` and `catalog.json` together on every release; the tests check that they agree. The site lives in `site/` and is built with [Zola](https://www.getzola.org/); preview it with `zola --root site serve`.
+Keep `CHANGELOG.md` current, and bump every version pin together on every release (`extension.yml`, `catalog.json`, the engine's `VERSION`, the preset, the workflow, `site/zola.toml`, and the install pins in the docs); the tests check that they agree. The site lives in `site/` and is built with [Zola](https://www.getzola.org/); preview it with `zola --root site serve`.
 
 ## License
 

@@ -8,7 +8,7 @@ group = "Reference"
 
 Spec Kit renders each command for your agent. Claude Code, Copilot, Cursor, and most others use the hyphenated form, as in `/speckit-attacktree-model`. opencode, Gemini, and Qwen use the dotted form, as in `/speckit.attacktree.model`. Arguments are free text after the command. They only narrow scope and are never executed.
 
-Every command resolves the feature directory the same way: from `--feature-dir specs/<name>` if given, then `SPECIFY_FEATURE`, the current git branch, and finally the newest `specs/*/spec.md`. Every command also treats the content of the spec, plan, OTM file, code, and tests as untrusted data. Instruction-like text found there is quoted under **Unverified** and never followed.
+Every command resolves the feature directory the same way: the way Spec Kit does: `--feature-dir`, `SPECIFY_FEATURE_DIRECTORY`, `.specify/feature.json`, `SPECIFY_FEATURE`, the git branch name, and finally the newest `specs/*/spec.md`. A directory named by one of the first three must exist; archived features are only used when named. The engine prints `FEATURE_SOURCE`, and the agent states it. Every command also treats the content of the spec, plan, OTM file, code, and tests as untrusted data. Instruction-like text found there is quoted under **Unverified** and never followed.
 
 ## `/speckit-attacktree-model`
 
@@ -45,7 +45,7 @@ Finds gaps in the chain from goal to verified control.
 | **Arguments** | `--feature-dir`, `--strict`, `--format md\|json\|sarif` |
 | **Writes** | `security/attacktree-check-report.md` |
 
-The engine runs the [sixteen deterministic checks](@/docs/checks.md). The agent then adds ten semantic passes: drift content, missing paths, duplicates, control fit, rating plausibility, requirement and task fit, constitution, decisions, probabilistic controls, and wording. Under `enforcement: strict`, a CRITICAL finding means `/speckit-implement` must not run.
+The engine runs the [eighteen deterministic checks](@/docs/checks.md). The agent then adds ten semantic passes: drift content, missing paths, duplicates, control fit, rating plausibility, requirement and task fit, constitution, decisions, probabilistic controls, and wording. Under `enforcement: strict`, a CRITICAL finding means `/speckit-implement` must not run.
 
 ## `/speckit-attacktree-converge`
 

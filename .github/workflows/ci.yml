@@ -12,11 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ["3.11", "3.13"]
+        python: ["3.9", "3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - name: Run tests
+        # jsonschema only cross-checks the engine's built-in validator; the engine never needs it
         run: uv run --python ${{ matrix.python }} --with pytest --with pyyaml --with jsonschema pytest -q -p no:cacheprovider
       - name: Engine smoke (bash wrapper)
         if: runner.os != 'Windows'
@@ -24,6 +25,19 @@ jobs:
           scripts/bash/attacktree.sh validate tests/fixtures/agent-assistant/specs/007-agent-assistant/attack-tree.yaml
           scripts/bash/attacktree.sh --repo tests/fixtures/agent-assistant --feature-dir specs/007-agent-assistant check --format sarif --output /tmp/attacktree.sarif || test $? -le 2
           scripts/bash/attacktree.sh --repo tests/fixtures/agent-assistant --feature-dir specs/007-agent-assistant simulate --no-monte-carlo || test $? -le 1
+          scripts/bash/attacktree.sh doctor
+      - name: Wrapper reports missing dependencies offline (exit 69)
+        if: runner.os != 'Windows'
+        run: |
+          shims="$(mktemp -d)"
+          printf '#!/bin/sh\nexit 1\n' > "$shims/python3"; cp "$shims/python3" "$shims/python"; chmod +x "$shims"/python*
+          set +e
+          UV_OFFLINE=1 UV_CACHE_DIR="$(mktemp -d)" PATH="$shims:$(dirname "$(command -v uv)"):/usr/bin:/bin" \
+            scripts/bash/attacktree.sh paths --json 2> /tmp/err.txt
+          code=$?
+          set -e
+          cat /tmp/err.txt
+          test "$code" -eq 69 && grep -q "missing dependencies" /tmp/err.txt
       - name: Engine smoke (PowerShell wrapper)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -57,6 +71,10 @@ jobs:
           specify extension add --dev "$GITHUB_WORKSPACE"
           specify extension list
           test -f .claude/skills/speckit-attacktree-model/SKILL.md || test -f .claude/commands/speckit.attacktree.model.md
+          test ! -e .specify/extensions/attacktree/.git
+          test ! -e .specify/extensions/attacktree/tests
+          .specify/extensions/attacktree/scripts/bash/attacktree.sh --version
+          .specify/extensions/attacktree/scripts/bash/attacktree.sh config check
           specify preset add --dev "$GITHUB_WORKSPACE/preset/attacktree-sdd"
           specify workflow add --dev "$GITHUB_WORKSPACE/workflow/attacktree-sdd"
 

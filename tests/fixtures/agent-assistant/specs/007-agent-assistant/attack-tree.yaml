@@ -12,7 +12,7 @@ attacktree:
     sha256: 08593946ccbf229185d431562e1d119890b97684e99d41bff901eb0dd4b981a5
   - path: spec.md
     sha256: db6dc3238cfd3873976a4c60171a79da8cf62dc3bb04544d0cd0306341ef0bc8
-  version: '0.1'
+  version: '0.2'
 project:
   id: 007-agent-assistant
   name: Agent Assistant

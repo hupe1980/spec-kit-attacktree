@@ -25,7 +25,7 @@ specify init demo --integration claude && cd demo
 specify extension add --dev /path/to/spec-kit-attacktree
 mkdir -p specs/001-agent-assistant
 cp /path/to/spec-kit-attacktree/examples/agent-assistant/specs/001-agent-assistant/spec.md specs/001-agent-assistant/
-export SPECIFY_FEATURE=001-agent-assistant
+export SPECIFY_FEATURE_DIRECTORY=specs/001-agent-assistant
 # in your agent:
 /speckit-attacktree-model
 /speckit-attacktree-simulate

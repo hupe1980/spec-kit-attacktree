@@ -7,7 +7,7 @@ group = "Reference"
 nav_title = "File format"
 +++
 
-`attack-tree.yaml` lives next to `spec.md` in each feature directory and is the single source of truth: `attack-tree.md` and the `CR-###` block in `spec.md` are rendered from it. The [JSON Schema](https://github.com/hupe1980/spec-kit-attacktree/blob/main/schemas/attack-tree.schema.json) describes its shape; the engine validates against the schema, the reference rules below, and the tree structure on every write. An annotated [skeleton](https://github.com/hupe1980/spec-kit-attacktree/blob/main/templates/attack-tree.yaml) and a [complete example](https://github.com/hupe1980/spec-kit-attacktree/blob/main/examples/agent-assistant/specs/001-agent-assistant/attack-tree.yaml) are in the repository.
+`attack-tree.yaml` lives next to `spec.md` in each feature directory and is the single source of truth: `attack-tree.md` and the `CR-###` block in `spec.md` are rendered from it. The [JSON Schema](https://github.com/hupe1980/spec-kit-attacktree/blob/main/schemas/attack-tree.schema.json) describes its shape; the engine validates against the schema (built in, no extra package), the reference rules below, and the tree structure on every write. The schema is closed: an unknown key in any entity is an error, which catches typos and flow mappings split by a comma. The current format version is `0.2`. An annotated [skeleton](https://github.com/hupe1980/spec-kit-attacktree/blob/main/templates/attack-tree.yaml) and a [complete example](https://github.com/hupe1980/spec-kit-attacktree/blob/main/examples/agent-assistant/specs/001-agent-assistant/attack-tree.yaml) are in the repository.
 
 ## Top level
 
@@ -133,7 +133,13 @@ A node with children is a subgoal and must not carry `attack`; a node without ch
       when: the user asks an unrelated question
       then: no tool call is issued and the attempt is logged
   tasks: [T011, T012]                        # optional, for tasks that cannot carry a tag; tasks tagged [CR-002] in tasks.md are matched at run time
+  method: test                               # test (default) | review | scan | simulation | ci | manual
+  evidence: [tests/retrieval/test_delimiting.py]   # optional: proving files that carry no marker
 ```
+
+`method` says what proves the requirement. `scan`, `simulation`, and `ci` requirements are decided only by a run recorded with `attacktree.sh record` (see [Verification](@/docs/evidence.md#requirements-proven-by-a-run)); a `ci` requirement can be `pending-ci` before the first push. `evidence` names test files converge should read even though they carry no `CR-###` marker, for projects that keep planning ids out of their code.
+
+`CR-###` ids are feature-local. A feature continues numbering after its baseline's highest id; reusing a baseline id is check A2. Two features may define the same number, which is why tests use the qualified marker `<feature-dir>/CR-###`.
 
 ## Verification
 
@@ -142,14 +148,17 @@ Appended by converge and never rewritten.
 ```yaml
 - id: verification.cr-002.2026-09-25
   requirement: CR-002
-  method: simulation                         # test | review | scan | simulation | manual | evidence
-  evidence: security/micro-sim-injection.md
-  result: pass                               # pass | fail | partial | inconclusive
-  verdict: verified                          # verified | implemented-unverified | partial | missing
-  bypass_rate: 12                            # optional; copied to the control
-  justification: 300 probes, 36 reached the planner, none triggered a tool call.
+  method: simulation                         # test | review | scan | simulation | ci | manual | evidence
+  evidence: specs/007-agent-assistant/security/records/CR-002-20260925T140100Z.json
+  result: pass                               # pass | fail | partial | inconclusive | pending
+  verdict: verified                          # verified | pending-ci | implemented-unverified | partial | missing
+  bypass_rate: 12                            # optional; copied to the probabilistic controls
+  justification: "300 probes, 36 reached the planner, none triggered a tool call."
   verified_at: "2026-09-25T14:03:00Z"
   commit: a1b2c3d
+  worktree: modified                         # clean | modified
+  worktree_digest: "sha256:…"                # only for a modified tree
+  evidence_sha256: "…"                       # SHA-256 of the cited file
 ```
 
 ## Decisions
@@ -186,11 +195,11 @@ attacktree:
 
 ## Baseline inheritance
 
-`attacktree.extends` may point at a project-level tree (by convention `.specify/memory/attack-tree.yaml`) that holds shared actors, assets, controls, and decisions. Entities from the baseline are visible for reference resolution, simulation, and rendering; the feature tree wins on id clashes. The baseline is never written by feature commands.
+`attacktree.extends` may point at a project-level tree (by convention `.specify/memory/attack-tree.yaml`) that holds shared actors, assets, controls, and decisions. Entities from the baseline are visible for reference resolution, simulation, and rendering; the feature tree wins on id clashes, except for `CR-###` ids, which must not repeat a baseline id (check A2). An `extends` that names a missing file is check A2 as well. The baseline is never written by feature commands; `attacktree.sh baseline init` creates it, and `--link` sets `extends` in every feature tree that has none. An incoming tree with `extends: null` never unlinks it.
 
 ## Drift hashes
 
-`attacktree.sources[]` records a SHA-256 per source file (`spec.md`, `plan.md`, and the configured OTM file). The hash is computed on universal-newline text with trailing newlines trimmed, so a CRLF checkout produces the same digest as an LF one. For Markdown sources every extension-managed block (`<!-- attacktree:begin -->` … `<!-- attacktree:end -->`, and any other extension's `<!-- <id>:begin -->` … `<!-- <id>:end -->`) is removed first, so rendering never counts as drift; any edit outside the markers does.
+`attacktree.sources[]` records a SHA-256 per source file (`spec.md`, `plan.md`, and the configured OTM file). The hash is computed on universal-newline text with trailing newlines trimmed, so a CRLF checkout produces the same digest as an LF one. For Markdown sources every extension-managed block (`<!-- attacktree:begin -->` … `<!-- attacktree:end -->`, and any other extension's `<!-- <id>:begin -->` … `<!-- <id>:end -->`) is removed first, so rendering never counts as drift; any edit outside the markers does. For Markdown sources the engine also records a hash per `##`/`###` section (`sections`), so A11 and the convergence report can name what changed and say whether `attacktree.sh rehash` is enough. A patch merge keeps the recorded hashes unless it is run with `--record-sources`.
 
 ## Determinism
 

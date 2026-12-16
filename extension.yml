@@ -3,7 +3,7 @@ schema_version: "1.0"
 extension:
   id: attacktree
   name: "AttackTree — Attack Tree Modeling & Control Simulation"
-  version: "0.1.0"
+  version: "0.2.0"
   description: "Attack trees with attacker profiles, AND/OR path simulation, control roadmaps, and control-to-test traceability"
   category: process
   effect: read-write
@@ -44,7 +44,7 @@ provides:
   scripts:
     - name: attacktree-python
       file: scripts/python/attacktree.py
-      description: "AttackTree engine: paths, init, seed, validate, merge, render, check, simulate, converge-scan, converge-apply"
+      description: "AttackTree engine: paths, init, seed, validate, merge, fmt, rehash, record, baseline, config, render, check, simulate, converge-scan, converge-apply"
       runtimes: [python]
     - name: attacktree-bash
       file: scripts/bash/attacktree.sh
@@ -128,6 +128,4 @@ config:
       diagram: mermaid
     verification:
       test_command: ""
-      scanners: []
-      evidence_markers: ["CR-"]
-      test_dirs: [tests, test, spec, __tests__]
+      test_dirs: [tests, test, spec, __tests__, fuzz, benches]

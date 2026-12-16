@@ -24,17 +24,28 @@ def sim_for(engine, repo: Path, feature: Path, **kw):
     return engine.simulate(model, cfg, scales, with_monte_carlo=False, **kw)
 
 
+def verdicts_with_evidence(repo: Path, verdicts):
+    from conftest import materialize_evidence
+    materialize_evidence(repo, verdicts)
+    return verdicts
+
+
 # --------------------------------------------------------------------------- checks
 
 def test_good_fixture_only_reports_expected_gaps(engine, agent_repo, agent_feature):
     findings, metrics, _ = run_check(engine, agent_repo, agent_feature)
     ids = checks(findings)
-    assert not ids & {"A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A10", "A11", "A12", "A13", "A15"}
+    assert not ids & {"A1", "A2", "A3", "A4", "A5", "A6", "A7", "A10", "A11", "A12", "A13", "A15", "A18"}
     assert "A14" in ids  # the needs-clarification node
+    # only CR-001 has a task that writes a test; the others are reminded (LOW), never "no task"
+    assert {f.location.split("#")[1] for f in findings if f.check == "A8"} == {"CR-002", "CR-003", "CR-004", "CR-005"}
+    assert all(f.severity == "low" and "writes a test" in f.summary for f in findings if f.check == "A8")
+    # the default model.baseline does not exist in the fixture: a LOW configuration note
+    assert [f.severity for f in findings if f.check == "A17"] == ["low"]
     assert sum(1 for f in findings if f.check == "A9") == 5
     assert metrics["goals"] == 3 and metrics["attack_vectors"] == 8 and metrics["requirements_with_tasks"] == 5
     assert metrics["goals_by_risk"] == {"high": 3}
-    assert engine.worst_severity(findings) == "high"  # CR-001/CR-003 done but unverified
+    assert engine.worst_severity(findings) == "medium"  # CR-001/CR-003 done but unverified: HIGH once converge has run
 
 
 def test_broken_fixture_reports_structural_findings(engine, tmp_path):
@@ -105,9 +116,15 @@ def test_drift_detected_after_spec_change_but_not_after_render(engine, agent_rep
 def test_a9_severity_follows_implementation_state(engine, agent_repo, agent_feature):
     findings, _, _ = run_check(engine, agent_repo, agent_feature)
     a9 = {f.location.split("#")[1]: f for f in findings if f.check == "A9"}
-    assert a9["CR-001"].severity == "high"     # tasks done, guards a critical goal
-    assert a9["CR-003"].severity == "high"     # tasks done, guards a critical goal
+    # tasks done, guards a critical goal: MEDIUM before the first converge run, HIGH afterwards
+    assert a9["CR-001"].severity == "medium" and "HIGH once converge has run" in a9["CR-001"].summary
+    assert a9["CR-003"].severity == "medium"
     assert a9["CR-002"].severity == "low" and "not started" in a9["CR-002"].summary
+    (agent_feature / "security").mkdir(exist_ok=True)
+    (agent_feature / "security" / "attacktree-convergence-report.json").write_text("{}", encoding="utf-8")
+    findings, _, _ = run_check(engine, agent_repo, agent_feature)
+    a9 = {f.location.split("#")[1]: f for f in findings if f.check == "A9"}
+    assert a9["CR-001"].severity == "high" and a9["CR-003"].severity == "high"
 
 
 def test_missing_task_is_a8_and_prose_mentions_do_not_count(engine, agent_repo, agent_feature):
@@ -635,9 +652,9 @@ def test_unknown_goal_is_never_mitigated_by_converge(engine, agent_repo, agent_f
             n["status"] = "needs-clarification"; n["name"] = "[NEEDS CLARIFICATION: flood?]"
     paths.model.write_text(engine.dump_yaml(model), encoding="utf-8")
     vf = agent_feature / "security" / "attacktree-verdicts.yaml"; vf.parent.mkdir(exist_ok=True)
-    vf.write_text(yaml.safe_dump({"verdicts": [
+    vf.write_text(yaml.safe_dump({"verdicts": verdicts_with_evidence(agent_repo, [
         {"requirement": rid, "verdict": "verified", "method": "test", "evidence": f"tests/x.py::{rid}", "result": "pass"}
-        for rid in ("CR-001", "CR-002", "CR-003", "CR-004", "CR-005")]}), encoding="utf-8")
+        for rid in ("CR-001", "CR-002", "CR-003", "CR-004", "CR-005")])}), encoding="utf-8")
     engine.converge_apply(paths, engine.load_config(agent_repo), vf, commit="x")
     statuses = {g["id"]: g["status"] for g in engine.load_model(paths.model)["goals"]}
     assert statuses["goal.disrupt-service"] == "open" and statuses["goal.forge-ticket"] == "mitigated"
@@ -657,11 +674,11 @@ def test_converge_promotes_planned_controls_from_evidence_and_scopes_bypass_rate
     cfg = engine.load_config(agent_repo)
     # CR-003's control is deterministic; CR-001's is probabilistic
     vf = agent_feature / "security" / "attacktree-verdicts.yaml"; vf.parent.mkdir(exist_ok=True)
-    vf.write_text(yaml.safe_dump({"verdicts": [
+    vf.write_text(yaml.safe_dump({"verdicts": verdicts_with_evidence(agent_repo, [
         {"requirement": "CR-002", "verdict": "implemented-unverified", "method": "review", "evidence": "src/retrieval/retriever.py:10"},
         {"requirement": "CR-003", "verdict": "verified", "method": "simulation", "evidence": "security/sim.md", "result": "pass", "bypass_rate": 5},
         {"requirement": "CR-001", "verdict": "verified", "method": "simulation", "evidence": "security/sim.md", "result": "pass", "bypass_rate": 12},
-    ]}), encoding="utf-8")
+    ])}), encoding="utf-8")
     engine.converge_apply(paths, cfg, vf, commit="x")
     ctrls = {c["id"]: c for c in engine.load_model(paths.model)["controls"]}
     assert ctrls["control.visibility-filtered-retrieval"]["status"] == "implemented"   # was planned, code found
@@ -723,7 +740,7 @@ def test_expired_decisions_protect_nothing(engine, agent_repo, agent_feature):
     sim = engine.simulate(model, cfg, engine.scales_of(engine.load_profiles(["default"])), with_monte_carlo=False)
     assert "goal.disrupt-service" in sim["blocking_goals"]
     vf = agent_feature / "security" / "attacktree-verdicts.yaml"; vf.parent.mkdir(exist_ok=True)
-    vf.write_text(yaml.safe_dump({"verdicts": []}), encoding="utf-8")
+    vf.write_text(yaml.safe_dump({"verdicts": verdicts_with_evidence(agent_repo, [])}), encoding="utf-8")
     engine.converge_apply(paths, cfg, vf, commit="x")
     assert {g["id"]: g["status"] for g in engine.load_model(paths.model)["goals"]}["goal.disrupt-service"] == "open"
     md = engine.render_markdown(engine.load_model(paths.model), engine.load_model(paths.model), paths, cfg)
@@ -809,7 +826,7 @@ def test_converge_follows_reverse_requirement_links(engine, agent_repo, agent_fe
     next(c for c in model["controls"] if c["id"] == "control.rate-limit")["requirements"] = ["CR-005"]
     paths.model.write_text(engine.dump_yaml(model), encoding="utf-8")
     vf = agent_feature / "security" / "attacktree-verdicts.yaml"; vf.parent.mkdir(exist_ok=True)
-    vf.write_text(yaml.safe_dump({"verdicts": [{"requirement": "CR-005", "verdict": "verified", "method": "test", "evidence": "tests/x.py::t", "result": "pass"}]}), encoding="utf-8")
+    vf.write_text(yaml.safe_dump({"verdicts": verdicts_with_evidence(agent_repo, [{"requirement": "CR-005", "verdict": "verified", "method": "test", "evidence": "tests/x.py::t", "result": "pass"}])}), encoding="utf-8")
     engine.converge_apply(paths, engine.load_config(agent_repo), vf, commit="x")
     ctrls = {c["id"]: c for c in engine.load_model(paths.model)["controls"]}
     assert ctrls["control.rate-limit"]["status"] == "verified"               # linked only through its own requirements list

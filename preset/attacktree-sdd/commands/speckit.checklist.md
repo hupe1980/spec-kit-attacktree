@@ -1,5 +1,5 @@
 ---
-description: "AttackTree companion: offer a security-controls checklist built from CR acceptance criteria and control validation steps"
+description: "Generate a custom checklist for the current feature based on user requirements, including a security-controls checklist built from CR-### acceptance criteria and control validation steps."
 strategy: append
 ---
 

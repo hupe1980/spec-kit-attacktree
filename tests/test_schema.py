@@ -30,27 +30,87 @@ def test_broken_fixture_reports_dangling_references_and_cycles(engine):
     assert any("cycle" in e for e in errs)
 
 
-def test_builtin_validation_catches_required_fields(engine):
-    errs = engine.builtin_validate({"attacktree": {"version": "0.1"}, "project": {"id": "x", "name": "x"},
-                                    "goals": [{"id": "goal.x", "name": "x"}],
-                                    "nodes": [{"id": "node.x", "name": "x", "attack": {"likelihood": 200}}],
-                                    "controls": [{"id": "control.x", "name": "x"}]})
+def test_validation_catches_required_fields(engine):
+    errs = engine.schema_validate({"attacktree": {"version": "0.2"}, "project": {"id": "x", "name": "x"},
+                                   "goals": [{"id": "goal.x", "name": "x"}],
+                                   "nodes": [{"id": "node.x", "name": "x", "attack": {"likelihood": 200}}],
+                                   "controls": [{"id": "control.x", "name": "x"}]})
     assert any("impact" in e for e in errs)
     assert any("parent" in e for e in errs)
     assert any("likelihood" in e for e in errs)
-    assert any("nodes is required" in e for e in errs)
+    assert any("'nodes' is a required property" in e for e in errs)
 
 
-def test_jsonschema_validation_if_available(engine):
-    pytest.importorskip("jsonschema")
+def test_validation_is_built_in_and_rejects_what_the_schema_rejects(engine):
+    """The engine validates the schema itself: the same result on every machine, jsonschema or not."""
     model = engine.load_yaml(GOOD)
-    assert engine.schema_validate(model) == []
+    model["assets"][0]["id"] = "asset.with_underscore"
+    assert any("with_underscore" in e for e in engine.schema_validate(model))
     bad = engine.load_yaml(GOOD)
     bad["controls"][0]["status"] = "bogus"
     assert any("bogus" in e for e in engine.schema_validate(bad))
     bad = engine.load_yaml(GOOD)
     bad["goals"][0]["impact"] = {"data": "enormous"}
     assert engine.schema_validate(bad)
+
+
+def test_unknown_keys_are_rejected_with_a_flow_style_hint(engine):
+    model = engine.load_yaml(GOOD)
+    model["controls"][0]["efect"] = "high"           # misspelt
+    model["nodes"][0]["write"] = None                # `{name: Read, write}` in flow style
+    errs = engine.schema_validate(model)
+    assert any("'efect'" in e for e in errs)
+    assert any("'write'" in e and "flow style" in e for e in errs)
+
+
+def test_schema_uses_only_keywords_the_engine_validates(engine):
+    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+    found = set()
+
+    def walk(node, in_props=False):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if not in_props:
+                    found.add(k)
+                walk(v, in_props=(k in ("properties", "$defs") and not in_props))
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+    walk(schema)
+    assert found <= engine.SCHEMA_KEYWORDS, found - engine.SCHEMA_KEYWORDS
+
+
+def test_validation_agrees_with_jsonschema_when_available(engine):
+    jsonschema = pytest.importorskip("jsonschema")
+    import copy
+    import random
+    validator = jsonschema.Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8")))
+    base = engine.load_yaml(GOOD)
+    rng = random.Random(7)
+
+    def mutate(o):
+        if isinstance(o, dict) and o:
+            k = rng.choice(list(o))
+            r = rng.random()
+            if r < 0.2:
+                del o[k]
+            elif r < 0.45:
+                o[k] = rng.choice([None, 1, "x", [], {}, True, -5, 500, "bad_id"])
+            elif r < 0.55:
+                o["zz_extra"] = 1
+            else:
+                mutate(o[k])
+        elif isinstance(o, list) and o:
+            i = rng.randrange(len(o))
+            if rng.random() < 0.3:
+                o[i] = rng.choice([None, "x", {}])
+            else:
+                mutate(o[i])
+    for _ in range(400):
+        m = copy.deepcopy(base)
+        for _ in range(rng.randint(1, 3)):
+            mutate(m)
+        assert bool(engine.schema_validate(m)) == bool(list(validator.iter_errors(m))), m
 
 
 def test_unknown_requires_tag_is_a_reference_error(engine):

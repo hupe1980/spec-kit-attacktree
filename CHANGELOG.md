@@ -4,6 +4,60 @@ All notable changes to the AttackTree extension are documented here. The format 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+This release applies field lessons from running attack trees in real feature work. It breaks compatibility; see "Breaking" before upgrading.
+
+### Breaking
+
+- `jsonschema` is no longer a dependency. Schema validation is built in, covers every keyword the shipped schema uses, and a test checks it against `jsonschema` on mutated trees. The catalog pins `pyyaml>=6,<7`.
+- The schema is closed: every entity (and `attack`, `sources`, `links`, `capabilities`, `exclusions`) rejects unknown keys. A flow mapping split by a comma (`{name: Read, write}`) now fails validation with a hint instead of adding a silent key. Tree format version is `0.2`.
+- `verification.scanners` is removed. Record a scanner, fuzzing, or micro attack simulation run with `record --requirement CR-### -- <command>`. A17 reports the key if it is still configured.
+- `verification.evidence_markers` has no fixed default. Unset, it is `["CR-"]`, unless git ignores `specs/`; then it is `[]`, and evidence comes from test paths named in `[CR-###]` tasks and `requirements[].evidence`.
+- A `verified` verdict needs an evidence pointer to a file that exists in the repository; a `::name` must occur in it and a `:line` must be within it. converge-apply stores the file's SHA-256 with the verdict, refuses unknown verdict keys, and refuses a `result` that contradicts the `verdict`.
+- converge-apply exits `3` with status `PENDING CI` when the only open items are `ci` requirements judged `pending-ci`. Both wrappers exit `69` (EX_UNAVAILABLE) when no Python with PyYAML is found and `uv` cannot provide one.
+- Feature resolution follows Spec Kit: `--feature-dir`, `SPECIFY_FEATURE_DIRECTORY`, `.specify/feature.json`, `SPECIFY_FEATURE`, branch name, newest spec. A directory named by the first three must exist; the engine stops rather than fall back. Archived features (`specs/archive/`) are only used when named.
+
+### Added
+
+- Requirements carry `method` (`test`, `review`, `scan`, `simulation`, `ci`, `manual`) and `evidence` (proving paths without a marker). A `scan`, `simulation`, or `ci` requirement is decided by a recorded run.
+- `record --requirement CR-### -- <command>` stores a run (exit code, summary, commit, worktree) under `security/records/`; adapters for `cargo-mutants` and `cargo-deny`; `--ci-url --result` records a CI run.
+- Verdict `pending-ci` (result `pending`) for a `ci` requirement whose local run passed before the CI run exists. A goal that would stop blocking once those controls count is listed under `goals.pending_ci` and does not block.
+- Worktree provenance: converge-scan, converge-apply, and records store the commit, whether the tree was modified, the changed paths (planning files excluded), and a digest over them. The convergence report says what each verdict was judged on.
+- Evidence discovery: test sources include `verification.test_dirs`, colocated tests (`verification.test_patterns`), and Rust test code (`#[cfg(test)]` items and out-of-line test modules); Cargo feature gating is reported under `feature_gated`. Feature-qualified markers `<feature-dir>/CR-###`; bare ids another feature defines are listed as ambiguous and cannot back a `verified` verdict.
+- Requirements covered by an unexpired decision on their goals or nodes are reported as `risk_accepted` and get no convergence task.
+- `merge --patch` (JSON Merge Patch per id, `append:`, `remove:`, `--record-sources`, `--dry-run`); merge notes for kept entries and per-section stats.
+- `fmt` (block-style YAML for incoming, patch, and verdict files), `rehash` (re-record source hashes after a wording-only edit), `baseline init [--force] [--link]`.
+- `config check | show | restore [--dry-run]`; `paths` prints `CONFIG_WARNINGS` and never stops on an unparsable tree or configuration.
+- A17: configuration problems (unknown, removed, or mistyped keys, an invalid scenario, an absolute `model.otm`, a missing baseline, markers while `specs/` is ignored, a reinstall that reset the configuration).
+- A18: a bare `CR-###` in non-test source while several features define it; `attacktree: ignore` silences a line.
+- Section hashes for `spec.md` and `plan.md`: A11 and the convergence report name the changed sections and say whether `rehash` is enough.
+- SARIF results carry line regions and the engine version. Wrapper `doctor` subcommand and `--version` everywhere.
+- The release workflow submits each release to Spec Kit's community catalog as an Extension Submission issue (`SPEC_KIT_CATALOG_TOKEN`); `.github/scripts/community_catalog.py` prints the issue body.
+
+### Changed
+
+- A8 is MEDIUM with the line when a requirement appears untagged in `tasks.md`, and LOW when its tasks include no test task. Task ids accept bold ids, `[~]`, and suffixes such as `T006a`.
+- A9 reaches HIGH only after converge has run once.
+- A10 names the latest allowed expiry date.
+- An incoming `extends: null` never unlinks a baseline.
+- `--repo` and `--feature-dir` are accepted before or after the subcommand; an explicit `--repo` is used as given.
+- The preset's commands restate the core command descriptions, and its tasks override asks for the qualified marker or a named test path.
+- CI tests Python 3.9, 3.11, and 3.13 and runs the wrappers offline.
+
+### Fixed
+
+- The engine writes UTF-8 to stdout and stderr, so Windows pipes no longer raise `UnicodeEncodeError` on `→` or `—`.
+- The reinstall check compares the configuration with the template regardless of line endings.
+- converge-apply writes the tree after the tasks append, so a failed append leaves no half-applied state.
+- `.extensionignore` keeps `.git`, virtual environments, editor folders, caches, and local configuration out of installs.
+
+### Documentation
+
+- README, site, and command files cover exit codes 0/1/2/3/69, `ci` requirements before the first push, what a verdict was judged on, planning drift and `rehash`, patch merges, test sources and qualified markers, the configuration check, and troubleshooting.
+
+## [0.1.0] - 2026-10-06
+
 ### Added
 
 **Commands**

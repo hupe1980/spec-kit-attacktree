@@ -46,9 +46,9 @@ attacktree.online saves trees as `.json` or `.json.gz`, but it publishes no sche
 
 ## Roadmap
 
-- **Next:** sequential AND gates with ordering; detectability on leaves feeding detective controls; coalition paths; a semantic `diff` of two trees for review; a cross-feature risk report; exporters for ADTool and, once specified, attacktree.online; adversarial test fixtures with injected instructions; pinned versions for the `uv` fallback; rejecting `extends` paths outside the repository.
+- **Next:** sequential AND gates with ordering; detectability on leaves feeding detective controls; coalition paths; a semantic `diff` of two trees for review; a cross-feature risk report; exporters for ADTool and, once specified, attacktree.online; adversarial test fixtures with injected instructions; rejecting `extends` paths outside the repository; promoting shared entries into the baseline.
 - **Later:** a fault-tree view; OSCAL control mapping; the convergence report as an in-toto attestation.
-- **Out of scope:** penetration testing, scanners, hosting, and dashboards. Scanner and simulation results are consumed as evidence; AttackTree does not produce them.
+- **Out of scope:** penetration testing, scanners, hosting, and dashboards. Scanner and simulation results are consumed as evidence through `attacktree.sh record`; AttackTree does not produce them.
 
 ## Related work
 

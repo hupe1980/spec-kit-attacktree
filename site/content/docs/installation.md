@@ -9,7 +9,7 @@ group = "Get started"
 ## Requirements
 
 - [Spec Kit](https://github.com/github/spec-kit) 1.0 or later, with a project initialised by `specify init`.
-- Python 3.11 or later with [PyYAML](https://pypi.org/project/PyYAML/). If PyYAML is missing, the wrapper scripts fall back to [uv](https://docs.astral.sh/uv/), which fetches PyYAML and jsonschema on the fly.
+- Python 3.9 or later with [PyYAML](https://pypi.org/project/PyYAML/) 6. If PyYAML is missing, the wrapper scripts fall back to [uv](https://docs.astral.sh/uv/), which fetches it on the fly. Schema validation is built in; nothing else is needed. `attacktree.sh doctor` shows which runtime the wrappers use. Offline without PyYAML, the wrappers exit `69` with the command that prepares the runtime.
 - Any coding agent that Spec Kit supports: Claude Code, GitHub Copilot, Cursor, Gemini CLI, opencode, Codex, and others.
 
 ## Install the extension
@@ -19,7 +19,7 @@ Pick one of three sources. All three install the same files into `.specify/exten
 **From a release archive.** The CLI asks you to confirm the URL because it is not in a catalog you trust yet.
 
 ```bash
-specify extension add attacktree --from https://github.com/hupe1980/spec-kit-attacktree/archive/refs/tags/v0.1.0.zip
+specify extension add attacktree --from https://github.com/hupe1980/spec-kit-attacktree/archive/refs/tags/v0.2.0.zip
 ```
 
 **From this project's catalog.** Register the catalog once, then install and update by name.

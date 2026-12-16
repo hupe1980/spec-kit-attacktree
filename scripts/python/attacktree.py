@@ -6,9 +6,15 @@ Subcommands
   init            Create an empty attack-tree.yaml for a feature
   seed            Derive assets and candidate goals from an Open Threat Model (OTM) file
   validate        Validate a tree against the schema, reference rules and tree structure
-  merge           Merge an LLM-produced tree into the existing one (stable ids, human fields kept)
+  merge           Merge an LLM-produced tree into the existing one (stable ids, human fields kept);
+                  --patch applies a partial document keyed by id instead of a complete one
+  fmt             Normalise an agent-written incoming, patch, or verdicts file before merge or converge-apply
+  rehash          Re-record the spec.md/plan.md/OTM hashes after an edit that left the tree valid
+  record          Run a command once (or record a CI run) as evidence: security/records/CR-###-<time>.json
+  baseline        init: write the project baseline at model.baseline (--link sets extends in feature trees)
+  config          check | show | restore: configuration problems, the effective configuration, the reinstall backup
   render          Render attack-tree.md and the CR block inside spec.md
-  check           Run gap checks A1–A16 (md | json | sarif), exit code reflects severity
+  check           Run gap checks A1–A18 (md | json | sarif), exit code reflects severity
   simulate        Attack paths per actor, residual risk, choke points, what-if roadmap, Monte Carlo
   converge-scan   Collect per-requirement evidence facts for the converge command
   converge-apply  Record verdicts, roll up control status, write the convergence report, append tasks
@@ -17,13 +23,14 @@ Semantics follow Schneier's attack trees: OR nodes take the best (most likely, c
 AND nodes need every child (likelihoods multiply, costs add). Leaves are attack vectors rated with
 complexity, cost and likelihood and feasible only for actors whose capabilities suffice. Controls
 attached to a node scale the likelihood of everything below it. Only the standard library plus
-PyYAML are required; `jsonschema` is used when available.
+PyYAML are required; schema validation is built in, so a tree validates the same on every machine.
 """
 from __future__ import annotations
 
 import argparse
 import copy
 import datetime as _dt
+import fnmatch
 import hashlib
 import json
 import math
@@ -33,14 +40,17 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:
     import yaml
 except ImportError:  # pragma: no cover
-    sys.stderr.write("attacktree: PyYAML is required (pip install pyyaml, or run via uv: uv run --with pyyaml ...)\n")
-    sys.exit(2)
+    # 69 (EX_UNAVAILABLE), as the wrappers use it: distinct from check's 1/2, simulate's 1 and converge's 1/3.
+    sys.stderr.write("attacktree: missing dependencies: PyYAML is not installed for this Python "
+                     "(python3 -m pip install 'pyyaml>=6,<7', or run through attacktree.sh, which can use uv)\n")
+    sys.exit(69)
 
+VERSION = "0.2.0"  # extension.version in extension.yml
 EXT_ROOT = Path(__file__).resolve().parent.parent.parent
 SCHEMA_PATH = EXT_ROOT / "schemas" / "attack-tree.schema.json"
 PROFILES_DIR = EXT_ROOT / "profiles"
@@ -48,6 +58,8 @@ PROFILES_DIR = EXT_ROOT / "profiles"
 MODEL_FILE = "attack-tree.yaml"
 RENDER_FILE = "attack-tree.md"
 SECURITY_DIR = "security"
+INCOMING_FILE = "incoming-attack-tree.yaml"
+PATCH_FILE = "incoming-attack-tree.patch.yaml"
 BEGIN_MARK = "<!-- attacktree:begin -->"
 END_MARK = "<!-- attacktree:end -->"
 MANAGED_BLOCK_RE = re.compile(r"<!-- [a-z0-9-]+:begin -->.*?<!-- [a-z0-9-]+:end -->\n*", re.S)
@@ -62,11 +74,18 @@ STATUS_SETS = {
     "all": {"proposed", "planned", "implemented", "verified"},
 }
 EVIDENCE_FOR_METHOD = {"test": "lab-validated", "scan": "lab-validated", "simulation": "lab-validated",
-                       "review": "design-reviewed", "manual": "end-to-end-validated", "evidence": "lab-validated"}
+                       "ci": "regression-tested", "review": "design-reviewed", "manual": "end-to-end-validated",
+                       "evidence": "lab-validated"}
+EVIDENCE_LEVELS = ["assumed", "design-reviewed", "lab-validated", "end-to-end-validated", "regression-tested"]
+# Requirement methods whose proof is a recorded run under security/records/, not a test file.
+RECORD_METHODS = ("scan", "simulation", "ci")
 
-TASK_RE = re.compile(r"^\s*-\s*\[( |x|X)\]\s*(T\d{3,})\b(.*)$")
+# A tasks.md checkbox line: `- [ ] T001 …`, also `- [x]`, `- [~]` (in progress, counts as open),
+# bold ids (`**T001**`), and inserted ids with a letter suffix (`T006a`).
+TASK_RE = re.compile(r"^\s*-\s*\[( |x|X|~)\]\s*\*{0,2}(T\d{3,}[a-z]?)\*{0,2}(?![\w*])(.*)$")
+TASK_NUM_RE = re.compile(r"\bT(\d{3,})[a-z]?\b")
 CR_RE = re.compile(r"\bCR-\d{3,}\b")
-CR_TAG_RE = re.compile(r"\[((?:CR-\d{3,})(?:\s*,\s*CR-\d{3,})*)\]")
+CR_TAG_RE = re.compile(r"\[((?:CR-\d{3,})(?:\s*,\s*CR-\d{3,})*)\]")  # [CR-001] or [CR-001, CR-002]; prose mentions do not count
 
 KEY_ORDER = {
     "root": ["attacktree", "project", "actors", "assets", "goals", "nodes", "controls", "requirements",
@@ -76,8 +95,8 @@ KEY_ORDER = {
                 "likelihood", "likelihood_range", "requires", "detectability", "references", "kind", "nodes", "effect",
                 "bypass_rate", "probabilistic", "assets", "controls", "acceptance", "tasks", "links", "touchpoints",
                 "validation", "requirement", "method", "evidence", "result", "verdict", "justification", "verified_at",
-                "verified_by", "commit", "target", "status", "owner", "rationale", "expires", "decided_at",
-                "retired_reason", "source", "notes"],
+                "verified_by", "commit", "worktree", "worktree_digest", "evidence_sha256", "target", "status", "owner",
+                "rationale", "expires", "decided_at", "retired_reason", "source", "notes"],
 }
 
 
@@ -131,7 +150,7 @@ def sort_entities(model: Dict[str, Any]) -> Dict[str, Any]:
             model[key] = sorted(items, key=lambda i: str(i.get("id", "")))
     ts = model.get("attacktree") or {}
     if isinstance(ts.get("sources"), list):
-        ts["sources"] = sorted(ts["sources"], key=lambda i: str(i.get("path", "")))
+        ts["sources"] = sorted(ts["sources"], key=lambda i: str(i.get("path", "") if isinstance(i, dict) else i))
     return model
 
 
@@ -151,6 +170,60 @@ def git(args: List[str], cwd: Path) -> Optional[str]:
         return out.stdout.strip() if out.returncode == 0 else None
     except OSError:
         return None
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read_yaml(path: Path) -> Tuple[Any, Optional[str]]:
+    """(document, None), or (None, first line of the parse error): for callers that report a bad file instead of
+    stopping on it."""
+    try:
+        return load_yaml(path), None
+    except SystemExit as exc:
+        return None, str(exc).splitlines()[0]
+
+
+# Planning files: their drift is A11's business, and converge writes into them, so they never make a tree "modified".
+PLANNING_PREFIXES = ("specs/", ".specify/")
+MAX_LISTED_CHANGES = 50
+
+
+def worktree_state(repo: Path) -> Dict[str, Any]:
+    """HEAD and how the working tree differs from it. Tracked changes and non-ignored untracked files count;
+    ignored files and planning files under specs/ and .specify/ do not. `digest` identifies the exact modified tree
+    (paths and contents), so a later run can tell whether it judges the same code."""
+    head = git(["rev-parse", "--short", "HEAD"], repo)
+    # Porcelain paths are relative to the git top level; the project may be a subdirectory of it (a monorepo).
+    prefix = git(["rev-parse", "--show-prefix"], repo) or ""
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                              "--no-renames", "--", "."], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        out = None
+    if head is None or out is None or out.returncode != 0:
+        return {"commit": head, "dirty": False, "changed": [], "digest": None, "git": head is not None}
+    paths = (entry[3:] for entry in out.stdout.decode("utf-8", "surrogateescape").split("\0") if len(entry) > 3)
+    paths = (p[len(prefix):] if prefix and p.startswith(prefix) else p for p in paths)
+    changed = sorted({p for p in paths if not p.startswith(PLANNING_PREFIXES)})
+    if not changed:
+        return {"commit": head, "dirty": False, "changed": [], "digest": None, "git": True}
+    h = hashlib.sha256()
+    for rel in changed:
+        f = repo / rel
+        h.update(rel.encode("utf-8", "surrogateescape") + b"\0")
+        h.update((sha256_file(f) if f.is_file() else "deleted").encode() + b"\n")
+    return {"commit": head, "dirty": True, "changed": changed, "digest": "sha256:" + h.hexdigest(), "git": True}
+
+
+def describe_worktree(state: Dict[str, Any]) -> str:
+    """`54c4118` (clean) or base `54c4118`, working tree modified (3 paths, sha256:abcd1234…)."""
+    base = f"`{state.get('commit') or 'no commit'}`"
+    if not state.get("dirty"):
+        return base + (" (clean)" if state.get("commit") else "")
+    n = state.get("count", len(state.get("changed") or []))
+    return f"base {base}, working tree modified ({n} path{'s' if n != 1 else ''}, {str(state.get('digest'))[:19]}…)"
 
 
 def md_escape(text: Any) -> str:
@@ -175,27 +248,82 @@ def find_repo_root(start: Path) -> Path:
 FEATURE_SOURCE = {"how": "none"}
 
 
-def resolve_feature_dir(repo: Path, explicit: Optional[str]) -> Optional[Path]:
-    """Resolution order: --feature-dir, $SPECIFY_FEATURE, current git branch, newest specs/*/spec.md."""
+def feature_paths(repo: Path) -> Dict[str, Path]:
+    """Feature directory name → path. A directory under `specs/` with a spec.md or attack-tree.yaml is a feature;
+    one without (`specs/archive/`) is a group whose children are features. A top-level feature wins a name clash."""
     specs = repo / "specs"
+    out: Dict[str, Path] = {}
+    if not specs.is_dir():
+        return out
+    groups = []
+    for d in sorted(specs.iterdir()):
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        if (d / "spec.md").exists() or (d / MODEL_FILE).exists():
+            out[d.name] = d
+        else:
+            groups.append(d)
+    for g in groups:
+        for d in sorted(g.iterdir()):
+            if d.is_dir() and ((d / "spec.md").exists() or (d / MODEL_FILE).exists()):
+                out.setdefault(d.name, d)
+    return out
+
+
+ARCHIVE_GROUPS = {"archive", "archived"}
+
+
+def is_archived(repo: Path, feature: Path) -> bool:
+    """A feature under specs/archive/ (or specs/archived/)."""
+    try:
+        parts = feature.resolve().relative_to((repo / "specs").resolve()).parts
+    except ValueError:
+        return False
+    return len(parts) > 1 and parts[0].lower() in ARCHIVE_GROUPS
+
+
+def _feature_at(repo: Path, value: str, origin: str) -> Path:
+    p = Path(value)
+    p = p if p.is_absolute() else repo / p
+    if not p.is_dir():
+        raise SystemExit(f"attacktree: {origin} names {value}, which does not exist; fix it or pass --feature-dir")
+    return p
+
+
+def resolve_feature_dir(repo: Path, explicit: Optional[str]) -> Optional[Path]:
+    """Resolution order: --feature-dir, $SPECIFY_FEATURE_DIRECTORY, .specify/feature.json (Spec Kit's own order),
+    then $SPECIFY_FEATURE, the git branch name, and the newest spec. A directory named by the first three must
+    exist; the engine never falls back past it. Archived features are only selected by name."""
     if explicit:
-        p = Path(explicit)
         FEATURE_SOURCE["how"] = "--feature-dir"
-        return p if p.is_absolute() else (repo / p)
+        return _feature_at(repo, explicit, "--feature-dir")
+    env_dir = os.environ.get("SPECIFY_FEATURE_DIRECTORY")
+    if env_dir:
+        FEATURE_SOURCE["how"] = "SPECIFY_FEATURE_DIRECTORY"
+        return _feature_at(repo, env_dir, "SPECIFY_FEATURE_DIRECTORY")
+    fj = repo / ".specify" / "feature.json"
+    if fj.exists():
+        try:
+            value = (json.loads(fj.read_text(encoding="utf-8")) or {}).get("feature_directory")
+        except (ValueError, AttributeError) as exc:
+            raise SystemExit(f"attacktree: {fj} is not valid JSON ({exc})") from None
+        if value:
+            FEATURE_SOURCE["how"] = "feature.json"
+            return _feature_at(repo, str(value), ".specify/feature.json")
+    known = {n: d for n, d in feature_paths(repo).items() if not is_archived(repo, d)}
     env = os.environ.get("SPECIFY_FEATURE")
-    if env and (specs / env).is_dir():
+    if env and env in known:
         FEATURE_SOURCE["how"] = "SPECIFY_FEATURE"
-        return specs / env
+        return known[env]
     branch = git(["rev-parse", "--abbrev-ref", "HEAD"], repo)
-    if branch and (specs / branch).is_dir():
+    if branch and branch in known:
         FEATURE_SOURCE["how"] = "git-branch"
-        return specs / branch
-    if specs.is_dir():
-        candidates = sorted((d for d in specs.iterdir() if d.is_dir() and (d / "spec.md").exists()),
-                            key=lambda d: d.stat().st_mtime, reverse=True)
-        if candidates:
-            FEATURE_SOURCE["how"] = "newest-spec"
-            return candidates[0]
+        return known[branch]
+    candidates = sorted((d for d in known.values() if (d / "spec.md").exists()),
+                        key=lambda d: d.stat().st_mtime, reverse=True)
+    if candidates:
+        FEATURE_SOURCE["how"] = "newest-spec"
+        return candidates[0]
     return None
 
 
@@ -208,16 +336,40 @@ def deep_update(base: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any
     return base
 
 
-def load_config(repo: Path) -> Dict[str, Any]:
+CONFIG_DIR = Path(".specify") / "extensions" / "attacktree"
+CONFIG_FILES = ("attacktree-config.yml", "attacktree-config.local.yml")
+# Spec Kit's `extension remove` keeps the configuration here; `add` then writes a fresh template.
+CONFIG_BACKUP = Path(".specify") / "extensions" / ".backup" / "attacktree" / "attacktree-config.yml"
+SCENARIOS = ("none", "current", "verified", "planned", "all")
+# Every configuration key: a tuple of allowed values, a type, or a nested mapping.
+CONFIG_SCHEMA: Dict[str, Any] = {
+    "profiles": list, "enforcement": ("warn", "strict"),
+    "risk": {"block_on": list, "scenario": SCENARIOS, "max_paths": int},
+    "simulation": {"iterations": int, "seed": int, "likelihood_spread": (int, float)},
+    "risk_acceptance": {"require_owner": bool, "max_duration_days": int},
+    "model": {"baseline": (str, type(None)), "otm": (str, type(None)), "write_requirements_to_spec": bool,
+              "render_markdown": bool, "diagram": ("mermaid", "none")},
+    "verification": {"test_command": str, "evidence_markers": list, "test_dirs": list, "test_patterns": list},
+}
+REMOVED_CONFIG = {
+    "verification.scanners": "0.2.0: record a scanner or micro-simulation run with "
+                             "`attacktree.sh record --requirement CR-### -- <command>`",
+}
+
+
+def load_config(repo: Path, strict: bool = True) -> Dict[str, Any]:
+    """Manifest defaults, then the configuration files, then SPECKIT_ATTACKTREE_* variables. With strict=False an
+    unparsable configuration file is skipped (paths and `config check` report it) instead of stopping the engine."""
     cfg: Dict[str, Any] = {}
     ext_manifest = EXT_ROOT / "extension.yml"
     if ext_manifest.exists():
         cfg = copy.deepcopy((load_yaml(ext_manifest).get("config") or {}).get("defaults") or {})
-    ext_dir = repo / ".specify" / "extensions" / "attacktree"
-    for name in ("attacktree-config.yml", "attacktree-config.local.yml"):
-        p = ext_dir / name
+    for name in CONFIG_FILES:
+        p = repo / CONFIG_DIR / name
         if p.exists():
-            deep_update(cfg, load_yaml(p) or {})
+            doc = load_yaml(p) if strict else read_yaml(p)[0]
+            if isinstance(doc, dict):
+                deep_update(cfg, doc)
     prefix = "SPECKIT_ATTACKTREE_"
     for key, value in os.environ.items():
         if key.startswith(prefix):
@@ -229,6 +381,122 @@ def load_config(repo: Path) -> Dict[str, Any]:
             elif name == "scenario":
                 cfg.setdefault("risk", {})["scenario"] = value
     return cfg
+
+
+def config_key_problems(doc: Any, where: str) -> List[Tuple[str, str, str]]:
+    """(dotted key, summary, recommendation) for unknown, removed, and mistyped keys of one configuration file."""
+    out: List[Tuple[str, str, str]] = []
+    if doc is None:
+        return out
+    if not isinstance(doc, dict):
+        return [("<root>", f"{where} is not a mapping", "Rewrite it from config-template.yml")]
+
+    def walk(node: Dict[str, Any], schema: Dict[str, Any], prefix: str) -> None:
+        for key, value in node.items():
+            dotted = f"{prefix}{key}"
+            if dotted in REMOVED_CONFIG:
+                out.append((dotted, f"`{dotted}` in {where} was removed in {REMOVED_CONFIG[dotted]}; it has no effect",
+                            f"Delete `{dotted}`"))
+                continue
+            if key not in schema:
+                known = ", ".join(sorted(schema))
+                out.append((dotted, f"Unknown key `{dotted}` in {where}; it has no effect",
+                            f"Delete it or fix the spelling (known keys here: {known})"))
+                continue
+            rule = schema[key]
+            if isinstance(rule, dict):
+                if isinstance(value, dict):
+                    walk(value, rule, dotted + ".")
+                elif value is not None:
+                    out.append((dotted, f"`{dotted}` in {where} must be a mapping", f"Write `{dotted}:` with sub-keys"))
+            elif isinstance(rule, tuple) and all(isinstance(x, str) for x in rule):
+                if value not in rule:
+                    out.append((dotted, f"`{dotted}: {value}` in {where} is not one of {', '.join(rule)}",
+                                f"Use one of {', '.join(rule)}"))
+            else:
+                types = rule if isinstance(rule, tuple) else (rule,)
+                ok = isinstance(value, types) and not (bool not in types and isinstance(value, bool))
+                if not ok:
+                    names = " or ".join("null" if t is type(None) else t.__name__ for t in types)
+                    out.append((dotted, f"`{dotted}` in {where} must be {names}, not {type(value).__name__}",
+                                f"Fix the value of `{dotted}`"))
+    walk(doc, CONFIG_SCHEMA, "")
+    return out
+
+
+def config_problems(repo: Path, cfg: Dict[str, Any], model: Optional[Dict[str, Any]] = None) -> List[Tuple[str, str, str, str]]:
+    """(severity, location, summary, recommendation): configuration that is silently ignored or that contradicts the
+    repository. Read by `check` (A17), `paths`, and `config check`."""
+    out: List[Tuple[str, str, str, str]] = []
+    for name in CONFIG_FILES:
+        f = repo / CONFIG_DIR / name
+        if not f.exists():
+            continue
+        rel = (CONFIG_DIR / name).as_posix()
+        doc, err = read_yaml(f)
+        if err:
+            out.append(("high", rel, f"{rel} is not valid YAML; the engine stops on it ({err})", "Fix the YAML syntax"))
+            continue
+        out += [("low", rel, summary, rec) for _, summary, rec in config_key_problems(doc, rel)]
+    cfg_rel = (CONFIG_DIR / CONFIG_FILES[0]).as_posix()
+    known = {f.stem for f in PROFILES_DIR.glob("*.yaml")}
+    profiles = cfg.get("profiles")
+    for prof in profiles if isinstance(profiles, list) else []:
+        if prof not in known:
+            out.append(("medium", cfg_rel, f"Profile `{prof}` does not exist; its scales and proposals are not applied",
+                        f"Use one of {', '.join(sorted(known))}"))
+    scenario = (cfg.get("risk") or {}).get("scenario")
+    if scenario is not None and scenario not in SCENARIOS:
+        out.append(("medium", cfg_rel, f"risk.scenario `{scenario}` is not a scenario; the simulation uses `current`",
+                    f"Use one of {', '.join(SCENARIOS)} (SPECKIT_ATTACKTREE_SCENARIO overrides it too)"))
+    base = (cfg.get("model") or {}).get("baseline")
+    if isinstance(base, str) and base and not (repo / base).exists() and not ((model or {}).get("attacktree") or {}).get("extends"):
+        out.append(("low", cfg_rel, f"model.baseline names {base}, which does not exist; feature trees get "
+                                    "`extends: null` and inherit nothing",
+                    "Run `attacktree.sh baseline init --link` to create it, or set `model.baseline: null`"))
+    otm = (cfg.get("model") or {}).get("otm")
+    if isinstance(otm, str) and otm and Path(otm).is_absolute():
+        out.append(("low", cfg_rel, f"model.otm is an absolute path ({otm}); it only resolves on this machine",
+                    "Give it relative to the feature directory or the repository"))
+    markers = (cfg.get("verification") or {}).get("evidence_markers")
+    if isinstance(markers, list) and markers and specs_ignored(repo):
+        out.append(("low", cfg_rel, "verification.evidence_markers asks tests to carry planning ids, but git ignores "
+                                    "specs/, so the ids would point at files nobody else has",
+                    "Remove evidence_markers (unset means none while specs/ is ignored) or set it to []"))
+    backup, live = repo / CONFIG_BACKUP, repo / CONFIG_DIR / CONFIG_FILES[0]
+    template = EXT_ROOT / "config-template.yml"
+    if backup.exists() and live.exists() and template.exists() and same_text(live, template):
+        (old_doc, err), (new_doc, _) = read_yaml(backup), read_yaml(live)
+        if err:
+            out.append(("low", CONFIG_BACKUP.as_posix(), f"The configuration backup is not valid YAML ({err})",
+                        "Fix or delete it; `config restore` cannot use it"))
+        old, new = flatten_config(old_doc or {}), flatten_config(new_doc or {})
+        differ = sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k)) if not err else []
+        if differ:
+            out.append(("medium", cfg_rel, "attacktree-config.yml is the fresh template a reinstall wrote; your previous "
+                                           f"configuration in {CONFIG_BACKUP.as_posix()} differs in "
+                                           + ", ".join(f"`{k}`" for k in differ),
+                        "Run `attacktree.sh config restore` to bring it back (removed keys are reported afterwards)"))
+    return out
+
+
+def same_text(a: Path, b: Path) -> bool:
+    """Equal content regardless of line endings (a Windows checkout or copy may turn LF into CRLF)."""
+    try:
+        return a.read_bytes().replace(b"\r\n", b"\n") == b.read_bytes().replace(b"\r\n", b"\n")
+    except OSError:
+        return False
+
+
+def flatten_config(doc: Any, prefix: str = "") -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    if isinstance(doc, dict):
+        for k, v in doc.items():
+            if isinstance(v, dict):
+                out.update(flatten_config(v, f"{prefix}{k}."))
+            else:
+                out[f"{prefix}{k}"] = v
+    return out
 
 
 def load_profiles(names: Iterable[str]) -> List[Dict[str, Any]]:
@@ -346,18 +614,33 @@ class Paths:
         }
 
 
+def repo_of(args: argparse.Namespace) -> Path:
+    """An explicit --repo is used as given; otherwise the nearest directory with .specify/ or .git above cwd."""
+    explicit = getattr(args, "repo", None)
+    return Path(explicit).resolve() if explicit else find_repo_root(Path.cwd())
+
+
 def get_paths(args: argparse.Namespace, cfg: Optional[Dict[str, Any]] = None) -> Paths:
-    repo = find_repo_root(Path(getattr(args, "repo", None) or os.getcwd()))
-    cfg = cfg if cfg is not None else load_config(repo)
+    repo = repo_of(args)
+    cfg = cfg if cfg is not None else load_config(repo, strict=False)
     feature = resolve_feature_dir(repo, getattr(args, "feature_dir", None))
+    if feature is not None:
+        print(f"feature: {feature_label(repo, feature)} (from {FEATURE_SOURCE['how']})", file=sys.stderr)
     return Paths(repo, feature, (cfg.get("model") or {}).get("otm") or None)
+
+
+def feature_label(repo: Path, feature: Path) -> str:
+    try:
+        return feature.resolve().relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return str(feature)
 
 
 # --------------------------------------------------------------------------- model helpers
 
 def empty_model(project_id: str, name: str, profiles: List[str], baseline: Optional[str]) -> Dict[str, Any]:
     return {
-        "attacktree": {"version": "0.1", "generated": now_iso(), "profiles": list(profiles), "extends": baseline,
+        "attacktree": {"version": "0.2", "generated": now_iso(), "profiles": list(profiles), "extends": baseline,
                        "sources": [], "exclusions": []},
         "project": {"id": project_id, "name": name},
         "actors": [], "assets": [], "goals": [], "nodes": [], "controls": [], "requirements": [],
@@ -372,16 +655,45 @@ def load_model(path: Path) -> Dict[str, Any]:
     return model
 
 
-def load_baseline(model: Dict[str, Any], model_path: Path) -> Optional[Dict[str, Any]]:
+def baseline_path(model: Dict[str, Any], model_path: Path) -> Optional[Path]:
+    """Where `attacktree.extends` points: relative to the tree (what init writes), else to the repository root."""
     ext = (model.get("attacktree") or {}).get("extends")
     if not ext:
         return None
-    p = Path(ext)
-    if not p.is_absolute():
-        p = (model_path.parent / p).resolve()
-    if not p.exists():
+    p = Path(str(ext))
+    if p.is_absolute():
+        return p
+    near = (model_path.parent / p).resolve()
+    if near.exists():
+        return near
+    return (find_repo_root(model_path.parent) / p).resolve()
+
+
+def _inside_repo(p: Path, model_path: Path) -> bool:
+    return p.resolve().is_relative_to(find_repo_root(model_path.parent).resolve())
+
+
+def load_baseline(model: Dict[str, Any], model_path: Path) -> Optional[Dict[str, Any]]:
+    p = baseline_path(model, model_path)
+    if not p or not p.exists() or not _inside_repo(p, model_path):
         return None
-    return load_yaml(p)
+    data = load_yaml(p)
+    return data if isinstance(data, dict) else None
+
+
+def baseline_missing(model: Dict[str, Any], model_path: Path) -> List[str]:
+    p = baseline_path(model, model_path)
+    if p and not _inside_repo(p, model_path):
+        return [f"attacktree.extends names {model['attacktree']['extends']}, which is outside the repository; "
+                "a baseline must live in the project"]
+    if p and not p.exists():
+        return [f"attacktree.extends names {model['attacktree']['extends']}, which does not exist "
+                "(create it with `attacktree.sh baseline init`, or set extends: null)"]
+    return []
+
+
+ENTITY_LISTS = ("actors", "assets", "goals", "nodes", "controls", "requirements", "verification", "decisions")
+HISTORY_LISTS = ("verification", "decisions")
 
 
 def merged_view(model: Dict[str, Any], baseline: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -389,12 +701,26 @@ def merged_view(model: Dict[str, Any], baseline: Optional[Dict[str, Any]]) -> Di
     if not baseline:
         return model
     view = copy.deepcopy(model)
-    for key in ("actors", "assets", "goals", "nodes", "controls", "requirements", "verification", "decisions"):
-        ids = {i.get("id") for i in view.get(key) or []}
+    for key in ENTITY_LISTS:
+        ids = {i.get("id") for i in view.get(key) or [] if isinstance(i, dict)}
         for item in baseline.get(key) or []:
-            if item.get("id") not in ids:
+            if isinstance(item, dict) and item.get("id") not in ids:
                 view.setdefault(key, []).append(item)
     return view
+
+
+def baseline_conflicts(model: Dict[str, Any], baseline: Optional[Dict[str, Any]]) -> List[str]:
+    """Feature requirements that reuse a baseline CR id: the clash would silently replace the baseline requirement
+    in the merged view and re-point the baseline's references."""
+    if not baseline:
+        return []
+    base_ids = set(index_by_id(baseline.get("requirements")))
+    clashes = sorted(set(index_by_id(model.get("requirements"))) & base_ids)
+    if not clashes:
+        return []
+    highest = max((int(m.group(1)) for i in base_ids if (m := re.match(r"CR-(\d+)$", str(i)))), default=0)
+    return [f"requirements[{rid}] redefines baseline requirement {rid}; feature CR ids continue after the "
+            f"baseline's highest (CR-{highest:03d})" for rid in clashes]
 
 
 def index_by_id(items: Optional[List[Dict[str, Any]]]) -> Dict[str, Dict[str, Any]]:
@@ -407,17 +733,105 @@ def strip_managed_blocks(text: str) -> str:
 
 
 def source_hash(path: Path) -> str:
+    """Content hash used for drift detection, stable across platforms: universal newlines, every extension-managed
+    block removed from Markdown, trailing newlines trimmed."""
     text = path.read_text(encoding="utf-8")
     if path.suffix == ".md":
         text = strip_managed_blocks(text)
     return hashlib.sha256(text.rstrip("\n").encode("utf-8")).hexdigest()
 
 
-def sources_for(paths: Paths) -> List[Dict[str, str]]:
-    out = []
+HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
+# Spec sections whose edits change wording, not what is modelled: drift there is a rehash candidate.
+WORDING_SECTION_RE = re.compile(r"requirement|scenario|stor(?:y|ies)|acceptance|success|criteria|edge case|"
+                                r"clarification|assumption|overview|summary|testing|notes", re.I)
+
+
+def section_hashes(path: Path) -> Dict[str, str]:
+    """Short hash per Markdown heading (levels 1–3, outside code fences), keyed `Parent › Child`; text before the
+    first heading is `(top)`. Same normalisation as `source_hash`."""
+    text = strip_managed_blocks(path.read_text(encoding="utf-8"))
+    sections: Dict[str, List[str]] = {"(top)": []}
+    trail: List[str] = []
+    current, fence = "(top)", False
+    for line in text.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        m = None if fence else HEADING_RE.match(line)
+        if m:
+            level = len(m.group(1))
+            trail = trail[:level - 1] + [re.sub(r"\s*\*\([^)]*\)\*$", "", m.group(2))]  # Spec Kit's *(mandatory)*
+            name = " › ".join(t for t in trail[1:] or trail)  # the document title is not part of the path
+            current = name
+            n = 2
+            while current in sections:
+                current = f"{name} ({n})"
+                n += 1
+            sections[current] = []
+        else:
+            sections[current].append(line)
+    return {k: hashlib.sha256("\n".join(v).strip().encode("utf-8")).hexdigest()[:16]
+            for k, v in sections.items() if k != "(top)" or "".join(v).strip()}
+
+
+def sources_for(paths: Paths) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
     for p in (paths.spec, paths.plan, paths.otm):
         if p and p.exists():
-            out.append({"path": p.name, "sha256": source_hash(p)})
+            entry: Dict[str, Any] = {"path": p.name, "sha256": source_hash(p)}
+            if p.suffix == ".md":
+                entry["sections"] = section_hashes(p)
+            out.append(entry)
+    return out
+
+
+def recorded_sources(model: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Recorded `attacktree.sources` by path. Malformed entries are skipped: A1 reports them."""
+    return {s["path"]: s for s in (model.get("attacktree") or {}).get("sources") or []
+            if isinstance(s, dict) and s.get("path")}
+
+
+def section_changes(recorded: Dict[str, Any], current: Dict[str, Any]) -> Optional[List[str]]:
+    """Changed, added (+), and removed (−) section names, or None when the record predates section hashes."""
+    old, new = recorded.get("sections"), current.get("sections")
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return None
+    return ([k for k in new if k in old and new[k] != old[k]] + [f"+{k}" for k in new if k not in old]
+            + [f"−{k}" for k in old if k not in new])
+
+
+def drift_advice(path: str, changes: Optional[List[str]], feature_dir: str) -> str:
+    rehash = f"`attacktree.sh rehash --feature-dir {feature_dir}`"
+    if not path.endswith(".md"):
+        return (f"Re-run the model command (the OTM file changed: seed again and compare goals); if the edit touches "
+                f"nothing the tree links to, run {rehash}")
+    if changes is None:
+        return ("Re-run the model command; if you reviewed the edit and it changes no asset, attack path, actor, or "
+                f"control, run {rehash} (it also starts tracking sections)")
+    if path == "spec.md" and changes and all(WORDING_SECTION_RE.search(c.lstrip("+−")) and "entit" not in c.lower()
+                                            for c in changes):
+        return (f"Only wording sections changed: if the edit adds no asset, actor, entry point, or attack path, run "
+                f"{rehash}; otherwise re-run the model command")
+    return ("Re-run the model command" + (" with --from-plan" if path == "plan.md" else "")
+            + f"; if you reviewed the edit and it changes nothing modelled, run {rehash}")
+
+
+def source_drift(paths: Paths, model: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Sources that changed since the tree recorded them, with the changed sections and what to do."""
+    records = recorded_sources(model)
+    out = []
+    for src in sources_for(paths):
+        rec = records.get(src["path"]) or {}
+        if rec.get("sha256") == src["sha256"]:
+            continue
+        if not rec.get("sha256"):
+            out.append({"path": src["path"], "sections": None, "never_hashed": True,
+                        "advice": "never hashed: re-run the model command, or `attacktree.sh rehash` if the tree "
+                                  "already accounts for it"})
+            continue
+        changes = section_changes(rec, src)
+        out.append({"path": src["path"], "sections": changes, "never_hashed": False,
+                    "advice": drift_advice(src["path"], changes, feature_label(paths.repo, paths.feature))})
     return out
 
 
@@ -495,59 +909,128 @@ class Tree:
 
 # --------------------------------------------------------------------------- validation
 
-def builtin_validate(model: Dict[str, Any]) -> List[str]:
+# The schema uses a small subset of JSON Schema 2020-12. The engine validates that subset itself, so the result
+# never depends on which Python packages a machine has; tests pin the subset (SCHEMA_KEYWORDS) to the schema.
+SCHEMA_KEYWORDS = {"$schema", "$id", "$defs", "$ref", "title", "description", "type", "properties", "required",
+                   "additionalProperties", "items", "pattern", "enum", "minLength", "minimum", "maximum", "minItems",
+                   "maxItems", "minProperties", "oneOf"}
+_JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None)}
+_SCHEMA_CACHE: Dict[str, Any] = {}
+
+
+def load_schema() -> Dict[str, Any]:
+    if "schema" not in _SCHEMA_CACHE:
+        _SCHEMA_CACHE["schema"] = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    return _SCHEMA_CACHE["schema"]
+
+
+def _type_ok(value: Any, name: str) -> bool:
+    if name == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if name == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    t = _JSON_TYPES.get(name)
+    return t is not None and isinstance(value, t) and not (name != "boolean" and isinstance(value, bool))
+
+
+def _validate_node(value: Any, node: Dict[str, Any], root: Dict[str, Any], path: List[str], errors: List[str]) -> None:
+    loc = "/".join(path) or "<root>"
+    if "$ref" in node:
+        ref = node["$ref"]
+        if not ref.startswith("#/"):
+            raise ValueError(f"unsupported $ref {ref}")
+        target: Any = root
+        for part in ref[2:].split("/"):
+            target = target[part]
+        _validate_node(value, target, root, path, errors)
+    if "oneOf" in node:
+        passing = 0
+        for option in node["oneOf"]:
+            sub: List[str] = []
+            _validate_node(value, option, root, path, sub)
+            passing += not sub
+        if passing != 1:
+            errors.append(f"{loc}: {value!r} is not valid under {'any' if not passing else 'exactly one'} of the given schemas")
+            return
+    if "type" in node:
+        types = node["type"] if isinstance(node["type"], list) else [node["type"]]
+        if not any(_type_ok(value, t) for t in types):
+            errors.append(f"{loc}: {value!r} is not of type {' or '.join(repr(t) for t in types)}")
+            return
+    if "enum" in node and value not in node["enum"]:
+        errors.append(f"{loc}: {value!r} is not one of {node['enum']}")
+    if isinstance(value, str):
+        if "minLength" in node and len(value) < node["minLength"]:
+            errors.append(f"{loc}: {value!r} is shorter than {node['minLength']}")
+        if "pattern" in node and not re.search(node["pattern"], value):
+            errors.append(f"{loc}: {value!r} does not match {node['pattern']!r}")
+    if _type_ok(value, "number"):
+        if "minimum" in node and value < node["minimum"]:
+            errors.append(f"{loc}: {value!r} is less than the minimum of {node['minimum']}")
+        if "maximum" in node and value > node["maximum"]:
+            errors.append(f"{loc}: {value!r} is greater than the maximum of {node['maximum']}")
+    if isinstance(value, list):
+        if "minItems" in node and len(value) < node["minItems"]:
+            errors.append(f"{loc}: {value!r} should be non-empty" if node["minItems"] == 1
+                          else f"{loc}: needs at least {node['minItems']} items")
+        if "maxItems" in node and len(value) > node["maxItems"]:
+            errors.append(f"{loc}: has more than {node['maxItems']} items")
+        if "items" in node:
+            for i, item in enumerate(value):
+                _validate_node(item, node["items"], root, path + [str(i)], errors)
+    if isinstance(value, dict):
+        if "minProperties" in node and len(value) < node["minProperties"]:
+            errors.append(f"{loc}: needs at least {node['minProperties']} properties")
+        for key in node.get("required") or []:
+            if key not in value:
+                errors.append(f"{loc}: {key!r} is a required property")
+        props = node.get("properties") or {}
+        extra = node.get("additionalProperties", True)
+        for key, item in value.items():
+            if key in props:
+                _validate_node(item, props[key], root, path + [str(key)], errors)
+            elif extra is False:
+                hint = " (an unquoted ': ' or ',' in flow style?)" if item is None else ""
+                errors.append(f"{loc}: additional property {key!r} is not allowed{hint}")
+            elif isinstance(extra, dict):
+                _validate_node(item, extra, root, path + [str(key)], errors)
+
+
+def schema_validate(model: Any) -> List[str]:
+    """Validate against schemas/attack-tree.schema.json with the engine's own validator (same result everywhere)."""
+    if not isinstance(model, dict):
+        return ["<root>: the tree is not a mapping"]
+    schema = load_schema()
     errors: List[str] = []
-    for key in ("attacktree", "project"):
-        if key not in model:
-            errors.append(f"missing required key '{key}'")
-    patterns = {
-        "actors": r"^actor\.", "assets": r"^asset\.", "goals": r"^goal\.", "nodes": r"^node\.",
-        "controls": r"^control\.", "requirements": r"^CR-\d{3,}$", "verification": r"^verification\.",
-        "decisions": r"^decision\.",
-    }
-    for key, pat in patterns.items():
-        for i, item in enumerate(model.get(key) or []):
-            if not isinstance(item, dict) or "id" not in item:
-                errors.append(f"{key}[{i}] has no id")
-                continue
-            if not re.match(pat, str(item["id"])):
-                errors.append(f"{key}[{i}] id '{item['id']}' does not match {pat}")
-    for g in model.get("goals") or []:
-        if isinstance(g, dict) and not g.get("impact"):
-            errors.append(f"goal {g.get('id')} impact is required")
-    for n in model.get("nodes") or []:
-        if isinstance(n, dict) and not n.get("parent"):
-            errors.append(f"node {n.get('id')} parent is required")
-        at = (n.get("attack") if isinstance(n, dict) else None) or {}
-        lk = at.get("likelihood")
-        if lk is not None and (not isinstance(lk, int) or not 0 <= lk <= 100):
-            errors.append(f"node {n.get('id')} attack.likelihood must be an integer 0–100")
-    for c in model.get("controls") or []:
-        if isinstance(c, dict) and not c.get("nodes"):
-            errors.append(f"control {c.get('id')} nodes is required")
-    for r in model.get("requirements") or []:
-        if isinstance(r, dict) and not r.get("controls"):
-            errors.append(f"requirement {r.get('id')} controls is required")
-    for d in model.get("decisions") or []:
-        if isinstance(d, dict):
-            for k in ("target", "status", "owner", "rationale", "expires"):
-                if not d.get(k):
-                    errors.append(f"decision {d.get('id')} missing '{k}'")
+    _validate_node(model, schema, schema, [], errors)
     return errors
 
 
-def schema_validate(model: Dict[str, Any]) -> List[str]:
-    try:
-        import jsonschema  # type: ignore
-    except ImportError:
-        return builtin_validate(model)
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    validator = jsonschema.Draft202012Validator(schema)
-    errors = []
-    for err in sorted(validator.iter_errors(model), key=lambda e: list(e.path)):
-        loc = "/".join(str(p) for p in err.path) or "<root>"
-        errors.append(f"{loc}: {err.message}")
-    return errors + builtin_validate(model)
+GWT_COMMA_RE = re.compile(r"^\s*given\b[\s:]*(?P<given>.+?),\s*when\b[\s:]*(?P<when>.+?),\s*then\b[\s:]*(?P<then>.+?)\s*$",
+                          re.I | re.S)
+GWT_RE = re.compile(r"^\s*given\b[\s:]*(?P<given>.+?)[,;]?\s+when\b[\s:]*(?P<when>.+?)[,;]?\s+then\b[\s:]*(?P<then>.+?)\s*$",
+                    re.I | re.S)
+
+
+def normalize_acceptance(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """Split acceptance scenarios written as one sentence ("Given …, when …, then …") into {given, when, then}.
+    A string that does not follow the form is left for the schema to reject."""
+    def fix(items: Any) -> Any:
+        if not isinstance(items, list):
+            return items
+        out = []
+        for ac in items:
+            m = (GWT_COMMA_RE.match(ac) or GWT_RE.match(ac)) if isinstance(ac, str) else None
+            out.append({k: m.group(k).strip() for k in ("given", "when", "then")} if m else ac)
+        return out
+    for r in doc.get("requirements") or []:
+        if isinstance(r, dict) and "acceptance" in r:
+            r["acceptance"] = fix(r["acceptance"])
+    append = doc.get("append")
+    for r in ((append.get("requirements") or {}).values() if isinstance(append, dict) and isinstance(append.get("requirements"), dict) else []):
+        if isinstance(r, dict) and "acceptance" in r:
+            r["acceptance"] = fix(r["acceptance"])
+    return doc
 
 
 def reference_errors(view: Dict[str, Any], scales: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -624,6 +1107,19 @@ def tasks_for_requirement(tasks: List[Dict[str, Any]], req: Dict[str, Any]) -> L
     declared = set(req.get("tasks") or [])
     rid = req.get("id")
     return [t for t in tasks if t["id"] in declared or rid in t["crs"]]
+
+
+TEST_TASK_RE = re.compile(r"\b(?:tests?|testing|tested|specs?|fuzz(?:ing|er)?|property[- ]based|e2e|"
+                          r"end-to-end|assert(?:s|ion)?|red[- ]team(?:ing)?|eval(?:uation)?s?)\b", re.I)
+
+
+def is_test_task(text: str, cfg: Dict[str, Any]) -> bool:
+    """A task that writes or extends a test: it says so, or it names a test source."""
+    if TEST_TASK_RE.search(text):
+        return True
+    dirs, pats = test_dir_parts(cfg), test_patterns(cfg)
+    return any(is_test_path(Path(evidence_path(m.group(1))).parts, dirs, pats)
+               for m in PATH_TOKEN_RE.finditer(text.replace("\\", "/")))
 
 
 # --------------------------------------------------------------------------- simulation
@@ -1162,7 +1658,8 @@ CHECK_NAMES = {
     "A7": "Control without requirement", "A8": "Requirement without task", "A9": "Requirement without verification",
     "A10": "Incomplete or expired decision", "A11": "Source drift", "A12": "Control status without evidence",
     "A13": "Link to unknown OTM entity", "A14": "Node needs clarification", "A15": "Actor without capabilities",
-    "A16": "Path enumeration truncated",
+    "A16": "Path enumeration truncated", "A17": "Configuration problem",
+    "A18": "Bare CR id in source shared by several features",
 }
 
 
@@ -1181,6 +1678,10 @@ def run_checks(paths: Paths, cfg: Dict[str, Any]) -> Tuple[List[Finding], Dict[s
     scales = scales_of(profiles)
     for e in reference_errors(view, scales):
         findings.append(Finding("A2", "critical", loc, e, "Point the reference at an existing id or add the entity"))
+    for e in baseline_conflicts(model, baseline):
+        findings.append(Finding("A2", "critical", loc, e, "Renumber the feature requirement (and its tags in tasks.md and tests)"))
+    for e in baseline_missing(model, paths.model):
+        findings.append(Finding("A2", "critical", loc, e, "Point extends at the project baseline"))
     structural = any(f.check in ("A1", "A2") for f in findings)
 
     tree = Tree(view)
@@ -1248,6 +1749,7 @@ def run_checks(paths: Paths, cfg: Dict[str, Any]) -> Tuple[List[Finding], Dict[s
     verifications: Dict[str, List[Dict[str, Any]]] = {}
     for v in view.get("verification") or []:
         verifications.setdefault(v.get("requirement"), []).append(v)
+    latest = latest_verification(view)
     for c in model.get("controls") or []:
         cid = c["id"]
         if c.get("status") == "rejected":
@@ -1256,14 +1758,15 @@ def run_checks(paths: Paths, cfg: Dict[str, Any]) -> Tuple[List[Finding], Dict[s
             findings.append(Finding("A7", "high", f"{loc}#{cid}", f"Control '{cid}' has no control requirement",
                                     "Derive a CR-### with acceptance criteria"))
         if c.get("status") == "verified":
-            ok = any(any(v.get("verdict") == "verified" or v.get("result") == "pass" for v in verifications.get(r, []))
-                     for r in reqs_by_ctrl.get(cid, []))
+            ok = any(is_verified(latest.get(r)) for r in reqs_by_ctrl.get(cid, []))
             if not ok:
                 findings.append(Finding("A12", "high", f"{loc}#{cid}", f"Control '{cid}' is marked verified but no requirement of it has a passing verification entry",
                                         "Run the converge command; claims are not evidence"))
 
     # A8/A9 requirements
     tasks = parse_tasks(paths.tasks)
+    converged_once = bool(model.get("verification")) or bool(
+        paths.security and (paths.security / "attacktree-convergence-report.json").exists())
     ctrl_index = index_by_id(view.get("controls"))
     goal_impact = {g["id"]: impact_level(g, scales) for g in active(view.get("goals"))}
     for r in model.get("requirements") or []:
@@ -1280,11 +1783,27 @@ def run_checks(paths: Paths, cfg: Dict[str, Any]) -> Tuple[List[Finding], Dict[s
                     worst = lvl
         rtasks = tasks_for_requirement(tasks, r)
         if paths.tasks and paths.tasks.exists() and not rtasks:
-            findings.append(Finding("A8", "high", f"{loc}#{rid}", f"Requirement '{rid}' has no task in tasks.md",
-                                    f"Add a task tagged [{rid}] or list task ids under requirements[].tasks"))
+            untagged = [t for t in tasks if rid in t["mentions"] and not t["crs"]]  # tagged for another CR: a cross-reference
+            if untagged:
+                where = ", ".join(f"tasks.md:{t['line']} ({t['id']})" for t in untagged)
+                findings.append(Finding("A8", "medium", f"{loc}#{rid}", f"Requirement '{rid}' appears untagged in {where}",
+                                        f"Write the tag `[{rid}]` in the task; a prose mention does not link it"))
+            else:
+                findings.append(Finding("A8", "high", f"{loc}#{rid}", f"Requirement '{rid}' has no task in tasks.md",
+                                        f"Add a task tagged [{rid}] or list task ids under requirements[].tasks"))
+        elif paths.tasks and paths.tasks.exists() and (r.get("method") or "test") == "test":
+            if not any(is_test_task(t["text"], cfg) for t in rtasks):
+                findings.append(Finding("A8", "low", f"{loc}#{rid}",
+                                        f"Requirement '{rid}' (method: test) has task(s) {', '.join(t['id'] for t in rtasks)} "
+                                        "but none of them writes a test",
+                                        f"Tag the task that writes its test `[{rid}]`, or add one"))
         if not verifications.get(rid):
             if rtasks and all(t["done"] for t in rtasks):
-                sev, note = ("high" if RISK_ORDER[worst] >= 2 else "medium"), "all tasks are done but nothing verifies it"
+                # Phase-aware: HIGH only once converge has run for the feature; before that it is a reminder.
+                sev = "high" if RISK_ORDER[worst] >= 2 and converged_once else "medium"
+                note = "all tasks are done but nothing verifies it"
+                if RISK_ORDER[worst] >= 2 and not converged_once:
+                    note += "; HIGH once converge has run"
             elif rtasks and any(t["done"] for t in rtasks):
                 sev, note = "medium", "implementation in progress"
             else:
@@ -1311,14 +1830,22 @@ def run_checks(paths: Paths, cfg: Dict[str, Any]) -> Tuple[List[Finding], Dict[s
         if exp < today():
             findings.append(Finding("A10", "high", f"{loc}#{did}", f"Decision '{did}' expired on {exp}", "Re-decide, control, or extend with a new rationale"))
         elif (exp - today()).days > max_days:
-            findings.append(Finding("A10", "medium", f"{loc}#{did}", f"Decision '{did}' exceeds max_duration_days ({max_days})", "Shorten the acceptance window"))
+            latest_ok = today() + _dt.timedelta(days=max_days)
+            findings.append(Finding("A10", "medium", f"{loc}#{did}",
+                                    f"Decision '{did}' expires {exp}, beyond risk_acceptance.max_duration_days "
+                                    f"({max_days} days from today: {latest_ok} at the latest)",
+                                    f"Set expires to {latest_ok} or earlier in attack-tree.yaml (decisions are human-owned: "
+                                    "a re-merge never changes them)"))
 
     # A11 drift
-    recorded = {s.get("path"): s.get("sha256") for s in (model.get("attacktree") or {}).get("sources") or []}
+    records = recorded_sources(model)
+    recorded = {k: v.get("sha256") for k, v in records.items()}
     for src in sources_for(paths):
         if recorded.get(src["path"]) and recorded[src["path"]] != src["sha256"]:
-            findings.append(Finding("A11", "medium", src["path"], f"{src['path']} changed since the tree was generated",
-                                    "Re-run the model command to refresh the attack tree"))
+            changes = section_changes(records[src["path"]], src)
+            what = f": {', '.join(changes)}" if changes else ""
+            findings.append(Finding("A11", "medium", src["path"], f"{src['path']} changed since the tree was generated{what}",
+                                    drift_advice(src["path"], changes, feature_label(paths.repo, paths.feature))))
         elif not recorded.get(src["path"]):
             findings.append(Finding("A11", "low", src["path"], f"{src['path']} was not hashed when the tree was generated", "Re-run the model command"))
 
@@ -1343,6 +1870,12 @@ def run_checks(paths: Paths, cfg: Dict[str, Any]) -> Tuple[List[Finding], Dict[s
             findings.append(Finding("A15", "medium", f"{loc}#{a['id']}",
                                     f"Actor '{a['id']}' is not rated for {', '.join(missing)}; that capability never limits which attack vectors it can run",
                                     "Rate skill, resources, access, and risk_appetite (see the profile's actor_archetypes)"))
+
+    findings += bare_shared_ids(paths, cfg, [r["id"] for r in model.get("requirements") or []])
+
+    # A17 configuration that is silently ignored or contradicts the repository
+    for sev, where, summary, rec in config_problems(paths.repo, cfg, model):
+        findings.append(Finding("A17", sev, where, summary, rec))
 
     findings = aggregate_a9(findings, loc)
     findings.sort(key=lambda f: (-SEVERITY_ORDER.get(f.severity, 0), f.check, f.location))
@@ -1388,8 +1921,7 @@ def summarize(view: Dict[str, Any], model: Dict[str, Any], tasks: List[Dict[str,
         "needs_clarification": sum(1 for n in nodes if n.get("status") == "needs-clarification"),
         "controls": len(model.get("controls") or []), "controls_by_status": by_status,
         "requirements": len(reqs), "requirements_with_tasks": sum(1 for r in reqs if tasks_for_requirement(tasks, r)),
-        "requirements_verified": sum(1 for r in reqs if any(v.get("verdict") == "verified" or v.get("result") == "pass"
-                                                             for v in verifications.get(r["id"], []))),
+        "requirements_verified": sum(1 for r in reqs if is_verified(latest_verification(view).get(r["id"]))),
         "decisions": len(model.get("decisions") or []), "findings": counts,
     }
 
@@ -1409,7 +1941,8 @@ def exit_code_for(findings: List[Finding], strict: bool) -> int:
 
 def report_md(findings: List[Finding], metrics: Dict[str, Any], paths: Paths, enforcement: str) -> str:
     lines = ["## AttackTree Check Report", ""]
-    lines.append(f"Feature: `{paths.feature.name if paths.feature else '?'}` · Tree: `{MODEL_FILE}` · Enforcement: `{enforcement}`")
+    lines.append(f"Feature: `{feature_label(paths.repo, paths.feature) if paths.feature else '?'}` (from {FEATURE_SOURCE['how']}) · "
+                 f"Tree: `{MODEL_FILE}` · Enforcement: `{enforcement}`")
     lines.append("")
     if findings:
         lines += ["| ID | Check | Severity | Location | Summary | Recommendation |", "|---|---|---|---|---|---|"]
@@ -1449,15 +1982,19 @@ def report_sarif(findings: List[Finding], paths: Paths) -> str:
                 uri = (paths.feature / uri).relative_to(paths.repo).as_posix()
             except ValueError:
                 uri = (paths.feature / uri).as_posix()
+        physical: Dict[str, Any] = {"artifactLocation": {"uri": uri.replace(os.sep, "/")}}
+        line = re.fullmatch(r"L(\d+)", f.location.split("#", 1)[1]) if "#" in f.location else None
+        if line:
+            physical["region"] = {"startLine": int(line.group(1))}
         results.append({
             "ruleId": f.check, "level": level.get(f.severity, "warning"),
             "message": {"text": f"{f.summary}. {f.recommendation}"},
-            "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri.replace(os.sep, "/")}}}],
+            "locations": [{"physicalLocation": physical}],
             "properties": {"severity": f.severity, "fragment": f.location.split("#", 1)[1] if "#" in f.location else ""},
         })
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0",
-        "runs": [{"tool": {"driver": {"name": "attacktree", "version": "0.1.0",
+        "runs": [{"tool": {"driver": {"name": "attacktree", "version": VERSION,
                                        "informationUri": "https://github.com/hupe1980/spec-kit-attacktree",
                                        "rules": list(rules.values())}},
                   "results": results}],
@@ -1472,23 +2009,189 @@ HUMAN_NODE_FIELDS = ("retired_reason", "notes")
 HUMAN_CONTROL_FIELDS = ("status", "evidence", "bypass_rate", "notes")
 
 
-def merge_models(existing: Dict[str, Any], incoming: Dict[str, Any], paths: Paths) -> Tuple[Dict[str, Any], Dict[str, int]]:
-    stats = {"added": 0, "updated": 0, "retired": 0, "kept": 0}
+RETIRED_DEFAULT = "Not present in the regenerated tree"
+RETIRABLE = ("goals", "nodes")  # removed by a patch: retired with their subtree, never deleted
+
+
+def merge_patch(target: Any, patch: Any) -> Any:
+    """RFC 7396 JSON Merge Patch: mappings merge recursively, `null` removes a key, everything else replaces."""
+    if not isinstance(patch, dict):
+        return copy.deepcopy(patch)
+    out = copy.deepcopy(target) if isinstance(target, dict) else {}
+    for k, v in patch.items():
+        if v is None:
+            out.pop(k, None)
+        else:
+            out[k] = merge_patch(out.get(k), v)
+    return out
+
+
+def _entity_fields(key: str) -> Set[str]:
+    return set(load_schema()["properties"][key]["items"].get("properties") or {})
+
+
+def apply_patch(existing: Dict[str, Any], patch: Dict[str, Any]) -> Tuple[Dict[str, Any], Set[str], List[str]]:
+    """Turn a partial document into a complete incoming tree.
+
+    Entity lists are keyed by `id`: a listed entry is merged into the existing one (RFC 7396), an unknown id is
+    added, and entries the patch does not mention stay as they are. `attacktree.exclusions` are upserted by
+    `entity`; `profiles` and `extends` replace. `append: {<list>: {<id>: {<field>: [items]}}}` adds list items
+    without restating the list. `remove:` lists ids to retire (goals and nodes, with their subtree), to delete
+    (actors, assets, controls, requirements), or `exclusion:<entity>` to drop. History (`verification`,
+    `decisions`) is append-only.
+
+    Returns (incoming, removed ids, errors).
+    """
+    errors: List[str] = []
+    known = set(ENTITY_LISTS) | {"attacktree", "project", "remove", "append"}
+    for key in patch:
+        if key not in known:
+            errors.append(f"patch: unknown top-level key '{key}'")
+    out = copy.deepcopy(existing)
+    if isinstance(patch.get("project"), dict):
+        out["project"] = merge_patch(out.get("project") or {}, patch["project"])
+
+    fields_of = {key: _entity_fields(key) for key in ENTITY_LISTS}
+    for key in ENTITY_LISTS:
+        entries = patch.get(key)
+        if entries is None or entries == {}:
+            continue  # `goals:`, `goals: {}` and `goals: []` all mean "no entries"
+        if not isinstance(entries, list):
+            errors.append(f"patch: {key} must be a list of entries with an id, e.g. `{key}: [{{id: ...}}]`, "
+                          f"or `{key}: []` for none")
+            continue
+        current = index_by_id(out.get(key))
+        for n, entry in enumerate(entries):
+            if not isinstance(entry, dict) or not entry.get("id"):
+                errors.append(f"patch: {key}[{n}] has no id")
+                continue
+            if key in HISTORY_LISTS and entry["id"] in current:
+                if entry != current[entry["id"]]:
+                    errors.append(f"patch: {key}[{entry['id']}] already exists; history is append-only "
+                                  "(add a new entry instead of rewriting one)")
+                continue
+            # RFC 7396 drops null values, so the null-valued junk key of an unquoted flow-style comma
+            # (`{name: Read, write}`) would vanish and leave a truncated value: refuse it before merging.
+            junk = [k for k, v in entry.items() if v is None and k not in fields_of[key]]
+            if junk:
+                errors += [f"patch: {key}[{entry['id']}]: additional property {k!r} is not allowed "
+                           "(an unquoted ': ' or ',' in flow style?)" for k in junk]
+                continue
+            current[entry["id"]] = merge_patch(current.get(entry["id"]), entry)
+        out[key] = list(current.values())
+
+    append = patch.get("append") or {}
+    if not isinstance(append, dict):
+        errors.append("patch: append must map an entity list to {id: {field: [items]}}")
+        append = {}
+    for key, by_id in append.items():
+        if key not in ENTITY_LISTS or key in HISTORY_LISTS or not isinstance(by_id, dict):
+            errors.append(f"patch: append.{key} is not an entity list that can be appended to")
+            continue
+        current = index_by_id(out.get(key))
+        fields_ok = _entity_fields(key) | {"actors", "requires"}
+        for eid, fields in by_id.items():
+            if eid not in current:
+                errors.append(f"patch: append.{key}.{eid} matches nothing in the tree")
+                continue
+            if not isinstance(fields, dict):
+                errors.append(f"patch: append.{key}.{eid} must map fields to lists")
+                continue
+            for field, items in fields.items():
+                entry = current[eid]
+                # attack.actors and attack.requires live in a leaf's attack block
+                target = entry.setdefault("attack", {}) if key == "nodes" and field in ("actors", "requires") else entry
+                if field not in fields_ok:
+                    errors.append(f"patch: append.{key}.{eid}.{field} is not a field of {key}")
+                    continue
+                have = target.get(field, [])
+                if not isinstance(have, list) or not isinstance(items, list):
+                    errors.append(f"patch: append.{key}.{eid}.{field}: both sides must be lists")
+                    continue
+                target[field] = have + [i for i in items if i not in have]
+
+    ts = out.setdefault("attacktree", {})
+    pts = patch.get("attacktree") or {}
+    if not isinstance(pts, dict):
+        errors.append("patch: attacktree must be a mapping")
+        pts = {}
+    for key, value in pts.items():
+        if key == "exclusions":
+            current_ex = {i.get("entity"): i for i in ts.get("exclusions") or [] if isinstance(i, dict)}
+            for n, entry in enumerate(value or []):
+                if not isinstance(entry, dict) or not entry.get("entity"):
+                    errors.append(f"patch: attacktree.exclusions[{n}] has no entity")
+                    continue
+                current_ex[entry["entity"]] = merge_patch(current_ex.get(entry["entity"]), entry)
+            ts["exclusions"] = list(current_ex.values())
+        elif key in ("profiles", "extends"):
+            ts[key] = copy.deepcopy(value)
+        elif key not in ("version", "generated", "sources"):  # engine-owned, recomputed on every merge
+            errors.append(f"patch: unknown attacktree key '{key}'")
+
+    removed: Set[str] = set()
+    remove = patch.get("remove") or []
+    if not isinstance(remove, list):
+        errors.append("patch: remove must be a list of ids")
+        remove = []
+    owner = {i: key for key in ENTITY_LISTS for i in index_by_id(out.get(key))}
+    for rid in remove:
+        rid = str(rid)
+        prefix, _, rest = rid.partition(":")
+        if prefix == "exclusion" and rest:
+            before = ts.get("exclusions") or []
+            ts["exclusions"] = [i for i in before if i.get("entity") != rest]
+            if len(ts["exclusions"]) == len(before):
+                errors.append(f"patch: remove '{rid}' matches no exclusion")
+            else:
+                removed.add(rid)  # merge_models must not carry the exclusion over from the existing tree
+        elif rid not in owner:
+            errors.append(f"patch: remove '{rid}' matches nothing in the tree")
+        elif owner[rid] in HISTORY_LISTS:
+            errors.append(f"patch: remove '{rid}' rejected; {owner[rid]} entries are history and are never deleted")
+        else:
+            out[owner[rid]] = [i for i in out[owner[rid]] if i.get("id") != rid]  # goals and nodes come back retired
+            removed.add(rid)
+    return out, removed, errors
+
+
+def merge_models(existing: Dict[str, Any], incoming: Dict[str, Any], paths: Paths, removed: Iterable[str] = (),
+                 notes: Optional[List[str]] = None, record_sources: bool = True) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Merge a complete incoming tree. `removed` names entries a patch deleted (controls, requirements, actors,
+    assets: not carried over; goals and nodes: retired); `notes` collects what the merge kept or dropped on its own.
+    With `record_sources` false the recorded source hashes are kept, so the merge acknowledges no drift."""
+    removed = set(removed)
+    notes = notes if notes is not None else []
+    stats: Dict[str, Any] = {"added": 0, "updated": 0, "retired": 0, "kept": 0, "removed": 0}
     result = copy.deepcopy(incoming)
     result["project"] = deep_update(copy.deepcopy(existing.get("project") or {}), incoming.get("project") or {})
     ts_old = existing.get("attacktree") or {}
     ts_new = result.setdefault("attacktree", {})
-    ts_new["version"] = "0.1"
+    ts_new["version"] = "0.2"
     ts_new["generated"] = now_iso()
     ts_new["profiles"] = ts_new.get("profiles") or ts_old.get("profiles") or ["default"]
-    ts_new["extends"] = ts_new.get("extends") or ts_old.get("extends")
-    ts_new["sources"] = sources_for(paths)
-    seen_ex = {str(e.get("entity")) for e in ts_new.get("exclusions") or []}
-    ts_new["exclusions"] = list(ts_new.get("exclusions") or []) + [e for e in ts_old.get("exclusions") or [] if str(e.get("entity")) not in seen_ex]
+    ts_new["extends"] = ts_new.get("extends") or ts_old.get("extends")  # an agent never unlinks the baseline
+    current = sources_for(paths)
+    if record_sources or not ts_old.get("sources"):
+        ts_new["sources"] = current
+    else:
+        ts_new["sources"] = copy.deepcopy(list(recorded_sources(existing).values()))  # malformed entries dropped
+        recorded = {k: v.get("sha256") for k, v in recorded_sources(existing).items()}
+        changed = [x["path"] for x in current if recorded.get(x["path"]) != x["sha256"]]
+        if changed:
+            notes.append(f"source hashes kept; {', '.join(changed)} changed since they were recorded, so A11 stays "
+                         "until the tree accounts for the edit (`merge --patch --record-sources`) or `rehash`")
+    seen_ex = {str(e.get("entity")) for e in ts_new.get("exclusions") or [] if isinstance(e, dict)}
+    ts_new["exclusions"] = list(ts_new.get("exclusions") or []) + [
+        e for e in ts_old.get("exclusions") or [] if isinstance(e, dict) and str(e.get("entity")) not in seen_ex
+        and f"exclusion:{e.get('entity')}" not in removed]
+
+    newly_retired: Set[str] = set()
 
     def merge_list(key: str, human: Tuple[str, ...], retire: bool, keep_statuses: Tuple[str, ...] = ()) -> None:
         old = index_by_id(existing.get(key))
         new = index_by_id(result.get(key))
+        carried: List[str] = []
         for iid, o in old.items():
             if iid in new:
                 n = new[iid]
@@ -1502,17 +2205,21 @@ def merge_models(existing: Dict[str, Any], incoming: Dict[str, Any], paths: Path
                     n.pop("retired_reason", None)
                 elif o.get("status") in keep_statuses:
                     n["status"] = o["status"]
-                stats["updated" if n != o else "kept"] += 1
             elif retire:
                 r = copy.deepcopy(o)
                 if r.get("status") != "retired":
                     r["status"] = "retired"
-                    r.setdefault("retired_reason", "Not present in the regenerated tree")
-                    stats["retired"] += 1
+                    r.setdefault("retired_reason", "Retired by patch" if iid in removed else RETIRED_DEFAULT)
+                    newly_retired.add(iid)
                 result.setdefault(key, []).append(r)
-            else:
+            elif iid not in removed:
+                # An incoming tree that forgets an entry must not lose it (it may carry status, evidence, tasks);
+                # deleting one is explicit: `merge --patch` with `remove:`.
                 result.setdefault(key, []).append(o)
-        stats["added"] += sum(1 for iid in new if iid not in old)
+                carried.append(iid)
+        if carried and key in ("controls", "requirements"):
+            notes.append(f"{key} kept although absent from the incoming tree: " + ", ".join(sorted(carried))
+                         + " (to delete one, use `merge --patch` with a `remove:` list)")
 
     merge_list("goals", HUMAN_GOAL_FIELDS, retire=True, keep_statuses=("open", "accepted", "transferred", "mitigated"))
     merge_list("nodes", HUMAN_NODE_FIELDS, retire=True, keep_statuses=("open", "needs-clarification"))
@@ -1524,13 +2231,15 @@ def merge_models(existing: Dict[str, Any], incoming: Dict[str, Any], paths: Path
         o = old_r.get(r["id"])
         if o and o.get("tasks") and not r.get("tasks"):
             r["tasks"] = o["tasks"]
-    for r in old_r.values():
-        if r["id"] not in index_by_id(result.get("requirements")):
-            result.setdefault("requirements", []).append(r)
-    for key in ("verification", "decisions"):
+    merge_list("requirements", (), retire=False)
+    for key in HISTORY_LISTS:
         merged = index_by_id(existing.get(key))
         for item in result.get(key) or []:
-            merged.setdefault(item["id"], item)
+            kept = merged.setdefault(item["id"], item)
+            if key == "decisions" and kept is not item and kept != item:
+                fields = sorted(k for k in set(kept) | set(item) if kept.get(k) != item.get(k))
+                notes.append(f"{item['id']} differs from the incoming tree in {', '.join(fields)}; decisions are "
+                             "human-owned, so the existing one was kept: edit attack-tree.yaml to change it")
         result[key] = list(merged.values())
     for g in result.get("goals") or []:
         g.setdefault("status", "open")
@@ -1548,13 +2257,44 @@ def merge_models(existing: Dict[str, Any], incoming: Dict[str, Any], paths: Path
                 n["status"] = "retired"
                 n.setdefault("retired_reason", f"Parent {n.get('parent')} was retired")
                 retired.add(n["id"])
-                stats["retired"] += 1
+                newly_retired.add(n["id"])
                 changed = True
     for c in result.get("controls") or []:
         c.setdefault("status", "proposed")
         c.setdefault("evidence", "assumed")
     for key in ("actors", "assets", "goals", "nodes", "controls", "requirements"):
         result.setdefault(key, [])
+
+    # stats cover every entity kind, so a patch that only touches one control is visible
+    sections: Dict[str, Dict[str, int]] = {}
+
+    def count(section: str, old: Dict[Any, Any], new: Dict[Any, Any], retired_ids: Set[str]) -> None:
+        c = {"added": len(set(new) - set(old)), "removed": len(set(old) - set(new)), "updated": 0, "kept": 0,
+             "retired": len(retired_ids & set(new))}
+        for i in set(old) & set(new):
+            if i not in retired_ids:
+                c["updated" if new[i] != old[i] else "kept"] += 1
+        for k in ("added", "removed", "updated", "kept", "retired"):
+            stats[k] += c[k]
+        if any(c[k] for k in ("added", "removed", "updated", "retired")):
+            sections[section] = {k: v for k, v in c.items() if v}
+
+    defaults = {"goals": {"status": "open"}, "nodes": {"status": "open"},
+                "controls": {"status": "proposed", "evidence": "assumed"}}
+
+    def as_merged(key: str, entity: Dict[str, Any]) -> Dict[str, Any]:
+        """An existing entry with the defaults the merge fills in, so filling them is not an update."""
+        filled = {**defaults.get(key, {}), **entity}
+        if key == "nodes" and filled["status"] == "open" and str(filled.get("name", "")).startswith("[NEEDS CLARIFICATION"):
+            filled["status"] = "needs-clarification"
+        return filled
+
+    for key in ENTITY_LISTS:
+        count(key, {i: as_merged(key, e) for i, e in index_by_id(existing.get(key)).items()},
+              index_by_id(result.get(key)), newly_retired if key in RETIRABLE else set())
+    count("attacktree.exclusions", {e.get("entity"): e for e in ts_old.get("exclusions") or [] if isinstance(e, dict)},
+          {e.get("entity"): e for e in ts_new.get("exclusions") or [] if isinstance(e, dict)}, set())
+    stats["sections"] = sections
     return result, stats
 
 
@@ -1793,7 +2533,8 @@ def render_markdown(model: Dict[str, Any], view: Dict[str, Any], paths: Paths, c
         for r in sorted(reqs, key=lambda x: x["id"]):
             rt = tasks_for_requirement(tasks, r)
             vs = ver.get(r["id"], [])
-            state = "verified" if any(v.get("verdict") == "verified" or v.get("result") == "pass" for v in vs) else ("has-evidence" if vs else "unverified")
+            last = latest_verification({"verification": vs}).get(r["id"])
+            state = "verified" if is_verified(last) else ((last or {}).get("verdict") or "unverified")
             L += [f"### {r['id']} ({r.get('priority', 'P2')}) — {state}", "", r.get("statement", ""), ""]
             for ac in r.get("acceptance") or []:
                 L.append(f"- **Given** {ac.get('given')}, **when** {ac.get('when')}, **then** {ac.get('then')}")
@@ -1851,33 +2592,935 @@ def upsert_cr_block(spec_path: Path, block: str) -> str:
 
 # --------------------------------------------------------------------------- converge
 
+DEFAULT_TEST_DIRS = ["tests", "test", "spec", "__tests__", "fuzz", "benches"]
+
+
+def test_dir_parts(cfg: Dict[str, Any]) -> List[Tuple[str, ...]]:
+    """Configured test directories as path segments from the repository root (`backend/tests` → two segments)."""
+    dirs = (cfg.get("verification") or {}).get("test_dirs") or DEFAULT_TEST_DIRS
+    parts = (tuple(x for x in Path(str(d).replace("\\", "/")).parts if x not in ("", ".", "/")) for d in dirs)
+    return [p for p in parts if p]
+
+
+def under_test_dir(parts: Sequence[str], test_dirs: List[Tuple[str, ...]]) -> bool:
+    """Whether a repository-relative path (as segments) lies inside one of the configured test directories."""
+    return any(len(parts) > len(d) and tuple(parts[:len(d)]) == d for d in test_dirs)
+
+
+# Colocated test files (`src/views/Panel.test.ts`, `pkg/auth_test.go`, `src/test_cli.py`), matched on the file name.
+DEFAULT_TEST_PATTERNS = ["*.test.*", "*.spec.*", "*_test.*", "*_tests.*", "test_*.*", "*_spec.*", "*Test.*", "*Tests.*"]
+IGNORE_PRAGMA_RE = re.compile(r"attacktree:\s*ignore", re.I)
+
+
+def test_patterns(cfg: Dict[str, Any]) -> List[str]:
+    pats = (cfg.get("verification") or {}).get("test_patterns")
+    return DEFAULT_TEST_PATTERNS if pats is None else [str(x) for x in pats]
+
+
+def is_test_path(parts: Sequence[str], test_dirs: List[Tuple[str, ...]], patterns: Sequence[str]) -> bool:
+    """A test source: inside a configured test directory, or named like a colocated test file."""
+    return under_test_dir(parts, test_dirs) or any(fnmatch.fnmatchcase(parts[-1], p) for p in patterns)
+
+
+# ---- Rust: which code is test code, and which Cargo features gate it. A small lexer, not regexes over raw text:
+# comments and literals are blanked first, `cfg` predicates are parsed (all/any/not), and an attribute covers exactly
+# the item that follows it (to its matching brace), so `#[cfg(test)] use x;` at the top of a file covers one line.
+RUST_RAW_STR_RE = re.compile(r'r(#*)"')
+RUST_CHAR_RE = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
+RUST_CFG_ATTR_RE = re.compile(r"#(!?)\[\s*cfg\s*\(")
+RUST_MOD_RE = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*([{;])")
+
+
+def rust_mask(src: str) -> str:
+    """`src` with comments and string/char literals replaced by spaces (newlines kept, so offsets and lines stay true)."""
+    out = list(src)
+    n = len(src)
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, b):
+            if out[k] != "\n":
+                out[k] = " "
+    i = 0
+    while i < n:
+        c = src[i]
+        if c == "/" and src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+        elif c == "/" and src.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+        elif c == "r" and RUST_RAW_STR_RE.match(src, i) and not (i and (src[i - 1].isalnum() or src[i - 1] == "_")
+                                                                  and src[i - 1] != "b"):
+            m = RUST_RAW_STR_RE.match(src, i)
+            end = src.find('"' + m.group(1), m.end())
+            j = n if end < 0 else end + 1 + len(m.group(1))
+        elif c == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            j = min(j + 1, n)
+        elif c == "'" and RUST_CHAR_RE.match(src, i):
+            j = RUST_CHAR_RE.match(src, i).end()
+        else:
+            i += 1
+            continue
+        blank(i, j)
+        i = j
+    return "".join(out)
+
+
+def _parse_cfg(s: str, i: int) -> Tuple[Any, int]:
+    """One cfg predicate at s[i:]: ("id", name) | ("eq", name, value) | ("fn", name, [args])."""
+    m = re.compile(r"\s*([A-Za-z_]\w*)\s*").match(s, i)
+    if not m:
+        raise ValueError("cfg predicate expected")
+    name, i = m.group(1), m.end()
+    if s.startswith("=", i):
+        v = re.compile(r'=\s*"((?:[^"\\]|\\.)*)"\s*').match(s, i)
+        if not v:
+            raise ValueError("cfg value expected")
+        return ("eq", name, v.group(1)), v.end()
+    if s.startswith("(", i):
+        args, i = [], i + 1
+        while True:
+            ws = re.compile(r"\s*").match(s, i)
+            i = ws.end()
+            if s.startswith(")", i):
+                return ("fn", name, args), i + 1
+            node, i = _parse_cfg(s, i)
+            args.append(node)
+            i = re.compile(r"\s*,?").match(s, i).end()
+    return ("id", name), i
+
+
+def _cfg_requires_test(n: Any) -> bool:
+    if n[0] == "id":
+        return n[1] == "test"
+    if n[0] == "fn" and n[1] == "all":
+        return any(_cfg_requires_test(a) for a in n[2])
+    if n[0] == "fn" and n[1] == "any":
+        return bool(n[2]) and all(_cfg_requires_test(a) for a in n[2])
+    return False  # not(...) and anything else never requires the test build
+
+
+def _cfg_required_features(n: Any) -> Set[str]:
+    if n[0] == "eq":
+        return {n[2]} if n[1] == "feature" else set()
+    if n[0] == "fn" and n[1] == "all":
+        return set().union(*(_cfg_required_features(a) for a in n[2]))
+    if n[0] == "fn" and n[1] == "any" and n[2]:
+        return set.intersection(*(_cfg_required_features(a) for a in n[2]))
+    return set()
+
+
+def _rust_close(mask: str, i: int, open_: str, close: str) -> int:
+    """Offset just past the bracket matching mask[i] (end of text when unbalanced)."""
+    depth = 0
+    for j in range(i, len(mask)):
+        if mask[j] == open_:
+            depth += 1
+        elif mask[j] == close:
+            depth -= 1
+            if not depth:
+                return j + 1
+    return len(mask)
+
+
+def rust_cfg_items(src: str) -> List[Dict[str, Any]]:
+    """Every `#[cfg(...)]`/`#![cfg(...)]` in a Rust source with the span it covers: {start, end, test, features, mod,
+    inner}.
+    An inner attribute covers the whole file; `mod` names an out-of-line module (`#[cfg(test)] mod tests;`)."""
+    mask = rust_mask(src)
+    out: List[Dict[str, Any]] = []
+    for m in RUST_CFG_ATTR_RE.finditer(mask):
+        try:
+            node, i = _parse_cfg(src, m.end())
+        except ValueError:
+            continue
+        close = re.compile(r"\s*,?\s*\)\s*\]").match(src, i)
+        if not close:
+            continue
+        item = {"test": _cfg_requires_test(node), "features": sorted(_cfg_required_features(node)), "mod": None,
+                "inner": bool(m.group(1))}
+        if m.group(1):
+            out.append({**item, "start": 0, "end": len(src)})
+            continue
+        i = close.end()
+        while True:  # further attributes and whitespace before the item
+            ws = re.compile(r"\s*").match(mask, i).end()
+            if mask.startswith("#[", ws):
+                i = _rust_close(mask, ws + 1, "[", "]")
+                continue
+            i = ws
+            break
+        mod = RUST_MOD_RE.match(mask, i)
+        if mod and mod.group(2) == ";":
+            out.append({**item, "start": m.start(), "end": mod.end(), "mod": mod.group(1)})
+            continue
+        brace, semi = mask.find("{", i), mask.find(";", i)
+        if brace >= 0 and (semi < 0 or brace < semi):
+            end = _rust_close(mask, brace, "{", "}")
+        else:
+            end = len(mask) if semi < 0 else semi + 1
+        out.append({**item, "start": _rust_item_head(src, m.start()), "end": _rust_line_end(src, end)})
+    return out
+
+
+def _rust_line_end(src: str, i: int) -> int:
+    """End of the line holding offset i: a marker after an item's closing brace (`fn t() {} // CR-001`) is its."""
+    j = src.find("\n", i)
+    return len(src) if j < 0 else j
+
+
+def _rust_item_head(src: str, start: int) -> int:
+    """Start of the comment and attribute lines directly above an attribute: `/// CR-001` over `#[cfg(...)]`
+    documents the item, so it belongs to the item's span."""
+    line_start = src.rfind("\n", 0, start) + 1
+    while line_start > 0:
+        prev = src.rfind("\n", 0, line_start - 1) + 1
+        text = src[prev:line_start - 1].strip()
+        if not (text.startswith("//") or text.startswith("#[")):
+            break
+        line_start = prev
+    return line_start
+
+
+class RustTests:
+    """Test code in a repository's Rust sources, read lazily and cached: `#[cfg(test)]` items in a file, files that
+    are test modules declared elsewhere (`#[cfg(test)] mod tests;` → src/tests.rs), and the Cargo features an
+    evidence location is compiled under."""
+
+    def __init__(self, repo: Path) -> None:
+        self.repo = repo
+        self._items: Dict[str, List[Dict[str, Any]]] = {}
+        self._module: Dict[str, bool] = {}
+
+    def items(self, rel: str) -> List[Dict[str, Any]]:
+        if rel not in self._items:
+            f = self.repo / rel
+            try:
+                src = f.read_text(encoding="utf-8", errors="ignore") if f.is_file() and f.stat().st_size <= 2_000_000 else ""
+            except OSError:
+                src = ""
+            self._items[rel] = rust_cfg_items(src) if "cfg" in src else []
+        return self._items[rel]
+
+    def regions(self, rel: str) -> List[Tuple[int, int]]:
+        """Spans of `rel` that only the test build compiles; [(0, end)] for a whole test module."""
+        if self.is_test_module(rel):
+            return [(0, sys.maxsize)]
+        return [(it["start"], it["end"]) for it in self.items(rel) if it["test"]]
+
+    def is_test_module(self, rel: str, depth: int = 0) -> bool:
+        """`rel` is compiled only for tests: `#![cfg(test)]`, or its parent module declares it under cfg(test)
+        (directly, or because the parent is itself a test module)."""
+        if rel in self._module:
+            return self._module[rel]
+        self._module[rel] = False  # cycle guard
+        f = Path(rel)
+        result = False
+        if any(it["test"] and it["inner"] for it in self.items(rel)):
+            result = True
+        elif f.name not in ("lib.rs", "main.rs") and depth < 8:
+            name, d = (f.parent.name, f.parent.parent) if f.name == "mod.rs" else (f.stem, f.parent)
+            for parent in (d / "lib.rs", d / "main.rs", d / "mod.rs", d.parent / f"{d.name}.rs"):
+                prel = parent.as_posix()
+                if prel == rel or not (self.repo / parent).is_file():
+                    continue
+                decl = [it for it in self.items(prel) if it["mod"] == name]
+                if any(it["test"] for it in decl) or (self._declares(prel, name) and self.is_test_module(prel, depth + 1)):
+                    result = True
+                    break
+        self._module[rel] = result
+        return result
+
+    def _declares(self, rel: str, name: str) -> bool:
+        try:
+            mask = rust_mask((self.repo / rel).read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            return False
+        return any(m.group(1) == name and m.group(2) == ";" for m in RUST_MOD_RE.finditer(mask))
+
+    def features(self, rel: str, offsets: Sequence[int]) -> List[str]:
+        """Cargo features the code at `offsets` (marker positions) is compiled under: file-wide `#![cfg(feature)]`
+        plus any `#[cfg(feature)]` item that encloses an offset. `cfg_attr` never gates code; `not(...)` never
+        requires a feature."""
+        feats: Set[str] = set()
+        for it in self.items(rel):
+            if not it["features"] or it["mod"]:
+                continue
+            if it["inner"] or any(it["start"] <= o < it["end"] for o in offsets):
+                feats.update(it["features"])
+        return sorted(feats)
+
+
+def blank_spans(content: str, spans: Sequence[Tuple[int, int]], keep: bool) -> str:
+    """`content` with the text inside `spans` (keep=False) or outside them (keep=True) replaced by spaces; newlines
+    stay, so offsets and line numbers are unchanged."""
+    inside = [False] * len(content)
+    for a, b in spans:
+        for k in range(max(a, 0), min(b, len(content))):
+            inside[k] = True
+    return "".join(c if c == "\n" or inside[k] == keep else " " for k, c in enumerate(content))
+
+
+def test_sources(repo: Path, cfg: Dict[str, Any], rust_tests: Optional["RustTests"] = None) -> List[Tuple[str, str]]:
+    """(path, searchable text) of every test source in the repository: files under `test_dirs` (whole file), colocated
+    test files matching `test_patterns` (whole file), Rust test modules (`#[cfg(test)] mod tests;` → whole file), and
+    the `#[cfg(test)]` items of any other Rust source. Read once per scan; the text outside a Rust test item is
+    blanked so line numbers stay true."""
+    rt = rust_tests or RustTests(repo)
+    dirs = test_dir_parts(cfg)
+    pats = test_patterns(cfg)
+    out: List[Tuple[str, str]] = []
+    seen: Set[str] = set()
+    for f in evidence_files(repo, repo):
+        rel = f.relative_to(repo).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        parts = tuple(rel.split("/"))
+        if parts[0] in ("specs", ".specify") or any(x in EVIDENCE_SKIP_DIRS or x.startswith(".") for x in parts[:-1]):
+            continue
+        suffix = f.suffix.lower()
+        in_dir = under_test_dir(parts, dirs)
+        colocated = not in_dir and suffix in TEST_SOURCE_SUFFIXES and any(fnmatch.fnmatchcase(parts[-1], p) for p in pats)
+        rust = not in_dir and not colocated and suffix == ".rs"
+        if not (in_dir or colocated or rust) or suffix in EVIDENCE_SKIP_SUFFIXES:
+            continue
+        try:
+            if not f.is_file() or f.stat().st_size > 2_000_000:
+                continue
+            content = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if rust and not rt.is_test_module(rel):
+            spans = rt.regions(rel)
+            if not spans:
+                continue
+            content = blank_spans(content, spans, keep=True)
+        out.append((rel, content))
+    return out
+
+
+def cargo_required_features(repo: Path) -> Dict[str, List[str]]:
+    """`[[test]]` targets with `required-features` in any Cargo.toml: test file path → features. Cargo skips them
+    silently unless the features are enabled."""
+    out: Dict[str, List[str]] = {}
+    for f in evidence_files(repo, repo):
+        if f.name != "Cargo.toml":
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for block in re.split(r"^\s*\[", text, flags=re.M):
+            if not block.startswith("[test]]"):
+                continue
+            name = re.search(r'^\s*name\s*=\s*"([^"]+)"', block, re.M)
+            path = re.search(r'^\s*path\s*=\s*"([^"]+)"', block, re.M)
+            feats = re.search(r"^\s*required-features\s*=\s*\[([^\]]*)\]", block, re.M)
+            if not feats or not (name or path):
+                continue
+            target = Path(os.path.normpath(f.parent / (path.group(1) if path else f"tests/{name.group(1)}.rs")))
+            try:
+                rel = target.relative_to(repo).as_posix()
+            except ValueError:
+                continue  # a test target outside the repository is never evidence here
+            out[rel] = re.findall(r'"([^"]+)"', feats.group(1))
+    return out
+
+
 EVIDENCE_SKIP_DIRS = {"__pycache__", "node_modules", "dist", "build", "target", "vendor", "coverage"}
 EVIDENCE_SKIP_SUFFIXES = {".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".bin", ".so", ".dylib", ".dll",
                           ".zip", ".gz", ".tar", ".class", ".jar", ".wasm", ".lock"}
 
 
-def find_evidence(repo: Path, rid: str, cfg: Dict[str, Any], touchpoints: List[str]) -> Dict[str, Any]:
-    dirs = (cfg.get("verification") or {}).get("test_dirs") or ["tests", "test", "spec", "__tests__"]
-    markers = (cfg.get("verification") or {}).get("evidence_markers") or ["CR-"]
-    hits: List[str] = []
-    number = rid.split("-", 1)[1]
-    pat = re.compile("|".join(re.escape(m.rstrip("-_")) + r"[-_]?" + re.escape(number) + r"(?!\d)" for m in markers), re.I)
-    for d in dirs:
-        base = repo / d
-        if not base.is_dir():
+def _norm_name(s: str) -> str:
+    """Case- and separator-insensitive form, so agent-assistant, Agent_Assistant and agent.assistant compare equal and
+    a qualifier also works inside an identifier (test_agent_assistant_cr_001)."""
+    return re.sub(r"[-_.]+", "_", s.lower()).strip("_")
+
+
+def feature_slug(name: str) -> str:
+    """Feature directory name without its numeric or timestamp prefix: 007-agent-assistant → agent-assistant."""
+    return re.sub(r"^(?:\d+-)+", "", name) or name
+
+
+def feature_dirs(repo: Path) -> List[str]:
+    return sorted(feature_paths(repo))
+
+
+def feature_alias_map(repo: Path, extra: Optional[str] = None) -> Dict[str, str]:
+    """Normalised qualifier → feature directory. The full directory name always qualifies; the slug only while
+    no other feature shares it (003-auth and 009-auth must be told apart by their full names)."""
+    names = set(feature_dirs(repo)) | ({extra} if extra else set())
+    slugs: Dict[str, List[str]] = {}
+    for n in names:
+        slugs.setdefault(_norm_name(feature_slug(n)), []).append(n)
+    out = {a: ns[0] for a, ns in slugs.items() if len(ns) == 1}
+    out.update({_norm_name(n): n for n in names})
+    return out
+
+
+def feature_marker(repo: Path, feature: str, rid: str) -> str:
+    """The qualified marker converge prints: `<feature-dir>/CR-###`. The full name stays unique when a later
+    feature shares the slug; the slug form (`agent-assistant/CR-001`) is still read while it is unique."""
+    return f"{feature}/{rid}"
+
+
+def resolve_qualifier(q: str, aliases: Dict[str, str]) -> Optional[str]:
+    """Feature a marker qualifier names, or None. `q` may carry a prefix (test_agent_assistant in
+    test_agent_assistant_cr_001); the longest alias it ends with wins. A qualifier naming no feature (docs in
+    docs/CR-001) resolves to None and the marker counts as bare."""
+    qn = _norm_name(q)
+    best = None
+    for a, feat in aliases.items():
+        if (qn == a or qn.endswith("_" + a)) and (best is None or len(a) > len(best[0])):
+            best = (a, feat)
+    return best[1] if best else None
+
+
+def requirement_index(repo: Path) -> Dict[str, List[str]]:
+    """CR id → feature directories whose model defines it. CR ids are feature-local, so one number may belong to
+    several features. Read once per scan; an unreadable sibling model is skipped, never fatal."""
+    out: Dict[str, List[str]] = {}
+    for name, d in feature_paths(repo).items():
+        mp = d / MODEL_FILE
+        if not mp.exists():
             continue
-        for p in base.rglob("*"):
-            if not p.is_file() or p.stat().st_size > 2_000_000 or p.suffix in EVIDENCE_SKIP_SUFFIXES:
+        try:
+            reqs = (load_yaml(mp) or {}).get("requirements") or []
+        except Exception:
+            continue
+        for r in reqs:
+            if isinstance(r, dict) and r.get("id"):
+                out.setdefault(str(r["id"]), []).append(name)
+    return out
+
+
+def features_defining(repo: Path, rid: str, exclude: Optional[Path] = None,
+                      index: Optional[Dict[str, List[str]]] = None) -> List[str]:
+    """Feature directories other than `exclude` whose model defines `rid`."""
+    idx = index if index is not None else requirement_index(repo)
+    return [n for n in idx.get(rid, []) if exclude is None or n != exclude.name]
+
+
+def evidence_files(repo: Path, base: Path) -> Iterable[Path]:
+    """Files under `base` worth searching for markers. In a git work tree: tracked and untracked files that no
+    .gitignore excludes. Elsewhere: a walk that never descends into a skipped or hidden directory."""
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "ls-files", "-z", "-co", "--exclude-standard", "--",
+                              base.relative_to(repo).as_posix()], capture_output=True, timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        out = None
+    if out is not None and out.returncode == 0:
+        for rel in out.stdout.decode("utf-8", "surrogateescape").split("\0"):
+            if rel:
+                yield repo / rel
+        return
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in EVIDENCE_SKIP_DIRS and not d.startswith("."))
+        for name in sorted(files):
+            yield Path(root) / name
+
+
+def specs_ignored(repo: Path) -> bool:
+    """Whether git ignores specs/: planning ids then must not appear in tracked code. Tracked specs count as not
+    ignored; `specs/`, `specs/*`, and `specs/**` patterns all count as ignored (the probe path catches the latter,
+    which leave the directory itself unignored)."""
+    if git(["ls-files", "--", "specs"], repo):
+        return False
+    try:
+        # Exit 0 when at least one path is ignored (-q takes a single path only).
+        return subprocess.run(["git", "-C", str(repo), "check-ignore", "--", "specs", "specs/attacktree-probe/spec.md"],
+                              capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def evidence_markers(cfg: Dict[str, Any], repo: Optional[Path] = None) -> List[str]:
+    """Configured markers; an empty list turns marker evidence off. Unset means `CR-`, or none when git ignores
+    specs/ (a project that keeps its plans local keeps their ids out of its code)."""
+    markers = (cfg.get("verification") or {}).get("evidence_markers")
+    if markers is None:
+        return [] if repo is not None and specs_ignored(repo) else ["CR-"]
+    return [str(m) for m in markers if str(m).strip()]
+
+
+# What may join two ids of one marker: `delivery/CR-001, CR-002`, `… CR-001 and CR-002`, `…_cr_001_and_cr_002`.
+MARKER_JOIN_RE = re.compile(r"[\s,;&+|/_-]*(?:(?:and|or|und)[\s,;&+|/_-]*)?", re.I)
+
+
+def marker_pattern(markers: List[str]) -> "re.Pattern[str]":
+    """Any requirement id in a configured spelling (CR-001, CR_001, CR001, cr-001), optionally qualified by a
+    feature name and '/' or '_': agent-assistant/CR-001, 007-agent-assistant/CR_001, test_agent_assistant_cr_001."""
+    ids = "|".join(re.escape(m.rstrip("-_")) + r"[-_]?\d+(?!\d)" for m in markers)
+    # The qualifier never contains an id itself, so `CR-001/CR-002` is two markers, not one qualified by `CR-001`.
+    q = r"(?P<q>(?!(?:" + ids + r"))[A-Za-z0-9](?:(?!(?:" + ids + r"))[A-Za-z0-9._-])*?)"
+    return re.compile(r"(?<![A-Za-z0-9])(?:" + q + r"[/_])?(?P<id>" + ids + ")", re.I)
+
+
+def marker_owners(content: str, pat: "re.Pattern[str]", number: str, aliases: Dict[str, str],
+                  definers: Optional[Set[str]] = None) -> Tuple[Set[str], bool, Optional[str]]:
+    """Features the markers of requirement `number` in `content` name, whether a bare one remains, and the
+    feature a bare one is inferred to belong to.
+
+    A marker names a feature by its own qualifier, or by the qualifier of the id it is joined to
+    (`delivery/CR-001 and CR-002`). A bare marker left over is inferred to belong to the file's feature when every
+    qualified marker in the file names the same one, and that feature defines the id (`definers`, when given).
+    An inference is a hint for the judge, never evidence by itself."""
+    named: Set[str] = set()
+    bare = False
+    context: Set[str] = set()
+    last_owner, last_end = None, -1
+    for m in pat.finditer(content):
+        owner = resolve_qualifier(m.group("q"), aliases) if m.group("q") else None
+        if owner:
+            context.add(owner)
+        elif last_owner and last_end >= 0:
+            gap = content[last_end:m.start("id")]
+            if "\n" not in gap and len(gap) <= 16 and MARKER_JOIN_RE.fullmatch(gap):
+                owner = last_owner
+        last_owner, last_end = owner, m.end()
+        if re.search(r"(\d+)$", m.group("id")).group(1) != number:
+            continue
+        if owner:
+            named.add(owner)
+        else:
+            bare = True
+    inferred = None
+    if bare and len(context) == 1 and (definers is None or context <= definers):
+        inferred = next(iter(context))
+    return named, bare, inferred
+
+
+TEST_SOURCE_SUFFIXES = {".py", ".rs", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".java", ".kt", ".kts", ".rb",
+                        ".cs", ".fs", ".cpp", ".cc", ".c", ".h", ".swift", ".php", ".scala", ".ex", ".exs", ".sh",
+                        ".feature", ".robot"}
+PATH_TOKEN_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.\w+)(?:::[\w.\[\]-]+)?")
+
+
+def named_evidence(repo: Path, req: Dict[str, Any], tasks: List[Dict[str, Any]], cfg: Dict[str, Any]) -> Dict[str, List[str]]:
+    """Paths a feature names as a requirement's evidence: its `evidence:` list, and test paths in the text of
+    the tasks linked to it (`tests/a_test.py`, backticked or not). Path → how it was named."""
+    test_dirs = test_dir_parts(cfg)
+    pats = test_patterns(cfg)
+    rust = RustTests(repo)
+    out: Dict[str, List[str]] = {}
+
+    def testish(path: str) -> bool:
+        parts = Path(path).parts
+        if Path(path).suffix.lower() not in TEST_SOURCE_SUFFIXES:
+            return False
+        if is_test_path(parts, test_dirs, pats):
+            return True
+        return Path(path).suffix == ".rs" and bool(rust.regions(Path(path).as_posix()))
+
+    def inside(path: str) -> bool:
+        return ".." not in Path(path).parts and (repo / path).resolve().is_relative_to(repo.resolve())
+
+    for e in req.get("evidence") or []:
+        path = evidence_path(e)
+        if inside(path):
+            out.setdefault(path, []).append("requirement evidence")
+    for t in tasks_for_requirement(tasks, req):
+        for m in PATH_TOKEN_RE.finditer(t["text"].replace("\\", "/")):
+            path = evidence_path(m.group(1))
+            if inside(path) and testish(path):
+                out.setdefault(path, []).append(f"task {t['id']}")
+    return out
+
+
+def find_evidence(repo: Path, rid: str, cfg: Dict[str, Any], touchpoints: List[str],
+                  feature: Optional[str] = None, other_features: Sequence[str] = (),
+                  named_paths: Optional[Dict[str, List[str]]] = None,
+                  sources: Optional[List[Tuple[str, str]]] = None,
+                  required_features: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
+    """Test sources that mention `rid`. A qualified marker (`agent-assistant/CR-001`, `test_agent_assistant_cr_001`)
+    counts only for the feature it names. A bare marker (`CR-001`) counts only while no other feature defines the
+    same id; otherwise the file is listed under `ambiguous_test_files` and is not evidence until it is qualified."""
+    markers = evidence_markers(cfg, repo)
+    hits: List[str] = []
+    inferred_hits: List[Dict[str, Any]] = []
+    ambiguous: List[Dict[str, Any]] = []
+    foreign: List[Dict[str, Any]] = []
+    number = rid.split("-", 1)[1]
+    aliases = feature_alias_map(repo, feature)
+    pat = marker_pattern(markers)
+    definers = ({feature} if feature else set()) | set(other_features)
+    if markers and sources is None:
+        sources = test_sources(repo, cfg)
+    texts = dict(sources or [])
+    for rel, content in (sources or []) if markers else []:
+        named, bare, inferred = marker_owners(content, pat, number, aliases, definers)
+        if feature and feature in named:
+            hits.append(rel)
+        elif inferred and other_features:
+            # Every qualified marker in the file names one feature: its bare id is that feature's, probably.
+            (inferred_hits if inferred == feature else foreign).append(
+                {"path": rel, "inferred_from": "file context"} if inferred == feature
+                else {"path": rel, "features": [inferred]})
+        elif bare and other_features:
+            ambiguous.append({"path": rel, "also_defined_in": list(other_features)})
+        elif bare:
+            hits.append(rel)
+        elif named:
+            foreign.append({"path": rel, "features": sorted(named)})
+    # A path the feature itself names counts for it, unless its markers name only another feature.
+    named_paths = named_paths or {}
+    present = {p for p in named_paths if (repo / p).is_file()}
+    present -= {a["path"] for a in foreign}
+    hits = sorted(set(hits) | present)
+    ambiguous = [a for a in ambiguous if a["path"] not in present]
+    inferred_hits = [a for a in inferred_hits if a["path"] not in present]
+    tp = [{"path": t, "exists": (repo / t).exists()} for t in touchpoints]
+    required_features = required_features if required_features is not None else cargo_required_features(repo)
+    gated = []
+    rust = RustTests(repo)
+    for rel in hits:
+        feats = set(required_features.get(rel, []))
+        if rel.endswith(".rs"):
+            text = texts.get(rel)
+            if text is None and (repo / rel).is_file():
+                text = (repo / rel).read_text(encoding="utf-8", errors="ignore")
+            # Gating counts where this requirement's markers are; a file named without markers: file-wide gates only.
+            offsets = [m.start() for m in pat.finditer(text or "")
+                       if re.search(r"(\d+)$", m.group("id")).group(1) == number] if markers else []
+            feats |= set(rust.features(rel, offsets))
+        feats = sorted(feats)
+        if feats:
+            gated.append({"path": rel, "features": feats})
+    out = {"test_files": hits, "ambiguous_test_files": sorted(ambiguous, key=lambda a: a["path"]),
+           "other_feature_test_files": sorted(foreign, key=lambda a: a["path"]),
+           "inferred_test_files": sorted(inferred_hits, key=lambda a: a["path"]), "touchpoints": tp,
+           "named": [{"path": p, "by": by, "exists": p in present} for p, by in sorted(named_paths.items())],
+           "feature_gated": gated}
+    if feature:
+        out["marker"] = feature_marker(repo, feature, rid) if markers else None
+    return out
+
+
+DOC_SUFFIXES = {".md", ".markdown", ".rst", ".txt", ".adoc"}
+
+
+def bare_shared_ids(paths: Paths, cfg: Dict[str, Any], rids: List[str]) -> List[Finding]:
+    """A18: a bare CR id in non-test source while several features define it. Scanned only when this feature has
+    such an id; tests, docs, specs/, and .specify/ are skipped."""
+    if not paths.feature:
+        return []
+    index = requirement_index(paths.repo)
+    shared = {r: [f for f in index.get(r, []) if f != paths.feature.name] for r in rids}
+    shared = {r: others for r, others in shared.items() if others}
+    if not shared:
+        return []
+    test_dirs = test_dir_parts(cfg)
+    test_names = {d[0] for d in test_dirs if len(d) == 1}  # a single name also matches nested (`crates/x/tests`)
+    pats = test_patterns(cfg)
+    aliases = feature_alias_map(paths.repo, paths.feature.name)
+    pat = marker_pattern(["CR-"])
+    rust = RustTests(paths.repo)
+    out: List[Finding] = []
+    for f in evidence_files(paths.repo, paths.repo):
+        rel = f.relative_to(paths.repo)
+        parts = rel.parts
+        if (parts[0] in ("specs", ".specify") or any(p in test_names for p in parts[:-1])
+                or is_test_path(parts, test_dirs, pats)
+                or any(p in EVIDENCE_SKIP_DIRS or p.startswith(".") for p in parts[:-1])
+                or f.suffix.lower() in DOC_SUFFIXES | EVIDENCE_SKIP_SUFFIXES or not f.is_file()
+                or f.stat().st_size > 1_000_000):
+            continue
+        try:
+            content = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not re.search(r"cr[-_]?\d", content, re.I):
+            continue
+        if f.suffix == ".rs":
+            if rust.is_test_module(rel.as_posix()):
                 continue
-            if any(part in EVIDENCE_SKIP_DIRS or part.startswith(".") for part in p.relative_to(base).parts[:-1]):
-                continue
-            try:
-                content = p.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            if pat.search(content):
-                hits.append(p.relative_to(repo).as_posix())
-    return {"test_files": sorted(hits), "touchpoints": [{"path": t, "exists": (repo / t).exists()} for t in touchpoints]}
+            content = blank_spans(content, rust.regions(rel.as_posix()), keep=False)  # #[cfg(test)] items are test code
+        # `attacktree: ignore` on a line exempts it (an example id in a comment, a fixture string)
+        content = "\n".join("" if IGNORE_PRAGMA_RE.search(line) else line for line in content.split("\n"))
+        hits = []
+        for rid, others in sorted(shared.items()):
+            _, bare, _ = marker_owners(content, pat, rid.split("-", 1)[1], aliases, {paths.feature.name, *others})
+            if bare:
+                number = rid.split("-", 1)[1]
+                m = next((x for x in pat.finditer(content) if re.search(r"(\d+)$", x.group("id")).group(1) == number
+                          and not (x.group("q") and resolve_qualifier(x.group("q"), aliases))), None)
+                line = content.count("\n", 0, m.start("id")) + 1 if m else 1
+                hits.append((rid, others, line))
+        if hits:
+            first = min(h[2] for h in hits)
+            ids = ", ".join(h[0] for h in hits)
+            others = sorted({o for h in hits for o in h[1]})
+            out.append(Finding("A18", "low", f"{rel.as_posix()}#L{first}",
+                               f"Bare {ids} in {rel.as_posix()}:{first}; also defined by {', '.join(others)}",
+                               f"Qualify it as `{feature_marker(paths.repo, paths.feature.name, hits[0][0])}`; if the "
+                               "line only mentions an id (an example, a fixture string), add `attacktree: ignore` to it"))
+    return out
+
+
+POINTER_NAME_RE = re.compile(r"::([\w.$-]+?)(?:\[.*\])?(?:\(\))?\s*$")
+POINTER_LINE_RE = re.compile(r"(?::|#L)(\d+)(?:-L?\d+)?\s*$")
+
+
+def check_evidence_pointer(repo: Path, rid: str, pointer: str) -> Optional[str]:
+    """The file a positive verdict cites must exist in the repository, a `::name` pointer must name something in
+    it, and a `:line` pointer must lie inside it. Returns the file's SHA-256, recorded beside the verdict."""
+    rel = evidence_path(pointer)
+    if not rel or rel == "none":
+        raise SystemExit(f"attacktree: {rid}: evidence '{pointer}' names no file")
+    f = (repo / rel).resolve()
+    if not f.is_relative_to(repo.resolve()):
+        raise SystemExit(f"attacktree: {rid}: evidence {rel} lies outside the repository")
+    if not f.is_file():
+        raise SystemExit(f"attacktree: {rid}: evidence {rel} does not exist (cite path::test_name or path:line of a file "
+                         "in the repository)")
+    data = f.read_bytes()
+    text = data.decode("utf-8", errors="ignore")
+    m = POINTER_NAME_RE.search(pointer)
+    if m and not rel.endswith(".json"):
+        name = m.group(1).split("::")[-1].split(".")[-1]
+        if name and not re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", text):
+            raise SystemExit(f"attacktree: {rid}: evidence {pointer} names '{name}', which does not occur in {rel}")
+    line = POINTER_LINE_RE.search(pointer) if not m else None
+    if line and int(line.group(1)) > text.count("\n") + 1:
+        raise SystemExit(f"attacktree: {rid}: evidence {pointer} points past the end of {rel} "
+                         f"({text.count(chr(10)) + 1} lines)")
+    return hashlib.sha256(data).hexdigest()
+
+
+def latest_verification(model: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Most recent verification entry per requirement (by verified_at, then file order)."""
+    latest: Dict[str, Dict[str, Any]] = {}
+    for v in model.get("verification") or []:
+        rid = v.get("requirement")
+        if rid and (rid not in latest or str(v.get("verified_at", "")) >= str(latest[rid].get("verified_at", ""))):
+            latest[rid] = v
+    return latest
+
+
+def is_verified(entry: Optional[Dict[str, Any]]) -> bool:
+    """Whether a verification entry passes. An explicit `verdict` decides; `result: pass` counts only in older
+    entries that carry no verdict."""
+    if not entry:
+        return False
+    if entry.get("verdict"):
+        return entry["verdict"] == "verified"
+    return entry.get("result") == "pass"
+
+
+def evidence_path(pointer: Any) -> str:
+    """File part of an evidence pointer: tests/a.py::test_x, tests/a.py:12, ./tests/a.py#L12 → tests/a.py."""
+    p = re.split(r"::|#|:(?=\d)", str(pointer or "").strip(), maxsplit=1)[0].strip().replace("\\", "/")
+    return p[2:] if p.startswith("./") else p
+
+
+# --------------------------------------------------------------------------- records
+
+RECORDS_DIR = "records"
+MAX_RECORD_OUTPUT = 200_000
+
+
+def _tail(text: str, limit: int) -> Tuple[str, bool]:
+    return (text, False) if len(text) <= limit else (text[-limit:], True)
+
+
+def _option_value(argv: Sequence[str], *names: str) -> Optional[str]:
+    for i, a in enumerate(argv):
+        for n in names:
+            if a == n and i + 1 < len(argv):
+                return argv[i + 1]
+            if a.startswith(n + "="):
+                return a.split("=", 1)[1]
+    return None
+
+
+def adapt_cargo_mutants(cwd: Path, argv: Sequence[str], exit_code: int, stdout: str, stderr: str,
+                        started: float = 0.0) -> Dict[str, Any]:
+    """Summarise `mutants.out/outcomes.json`. cargo-mutants exits 0 when every mutant is caught, 2 when some are
+    missed, 3 on timeouts (also when some were missed), 4 when the baseline fails. Fails closed: no outcomes
+    written by this run (missing, unreadable, or older than the run, as after `--list`) is not a pass."""
+    base = cwd / (_option_value(argv, "--dir", "-d") or ".")
+    out_dir = _option_value(argv, "--output", "-o")
+    path = (base / out_dir if out_dir else base) / "mutants.out" / "outcomes.json"
+    summary: Dict[str, Any] = {"outcomes_file": str(path.relative_to(cwd)) if path.is_relative_to(cwd) else str(path)}
+    try:
+        if path.stat().st_mtime < started:
+            raise ValueError("stale")
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        summary["error"] = ("outcomes.json predates this run" if str(exc) == "stale"
+                            else f"cannot read outcomes.json ({exc.__class__.__name__})")
+        return {"passed": False, "summary": summary}
+    for k in ("total_mutants", "caught", "missed", "timeout", "unviable"):
+        if isinstance(data.get(k), int):
+            summary[k] = data[k]
+    missed = []
+    for o in data.get("outcomes") or []:
+        sc = o.get("scenario")
+        if o.get("summary") == "MissedMutant" and isinstance(sc, dict) and isinstance(sc.get("Mutant"), dict):
+            m = sc["Mutant"]
+            line = ((m.get("span") or {}).get("start") or {}).get("line", m.get("line"))
+            fn = (m.get("function") or {}).get("function_name") if isinstance(m.get("function"), dict) else m.get("function")
+            missed.append(f"{m.get('file')}:{line} {fn or ''} → {m.get('replacement', '')}".strip())
+        if sc == "Baseline" and o.get("summary") != "Success":
+            summary["baseline"] = o.get("summary")
+    if missed:
+        summary["missed_mutants"] = missed[:50]
+    passed = exit_code == 0 and not summary.get("missed") and not summary.get("timeout") and "baseline" not in summary
+    return {"passed": passed, "summary": summary}
+
+
+def adapt_cargo_deny(cwd: Path, argv: Sequence[str], exit_code: int, stdout: str, stderr: str,
+                     started: float = 0.0) -> Dict[str, Any]:
+    """Summarise `cargo deny --format json check`: one JSON object per stderr line; the exit code is a bitmask of
+    the checks with errors (advisories 1, bans 2, licenses 4, sources 8)."""
+    advisories, codes, counts = set(), {}, {}
+    seen_json = False
+    for line in stderr.splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        seen_json = True
+        fields = obj.get("fields") or {}
+        if obj.get("type") == "diagnostic":
+            sev = fields.get("severity")
+            counts[sev] = counts.get(sev, 0) + 1
+            if fields.get("code"):
+                codes[fields["code"]] = codes.get(fields["code"], 0) + 1
+            if isinstance(fields.get("advisory"), dict) and fields["advisory"].get("id"):
+                advisories.add(fields["advisory"]["id"])
+        elif obj.get("type") == "summary":
+            counts["summary"] = fields
+    summary: Dict[str, Any] = {"failed_checks": [n for bit, n in ((1, "advisories"), (2, "bans"), (4, "licenses"),
+                                                                  (8, "sources")) if exit_code > 0 and exit_code & bit]}
+    if seen_json:
+        summary.update({"advisories": sorted(advisories), "codes": codes, "diagnostics": counts})
+    else:
+        summary["note"] = "no JSON diagnostics; run `cargo deny --format json check` for advisory ids"
+    return {"passed": exit_code == 0, "summary": summary}
+
+
+ADAPTERS = {"cargo-mutants": adapt_cargo_mutants, "cargo-deny": adapt_cargo_deny}
+
+
+def pick_adapter(name: str, argv: Sequence[str]) -> Optional[str]:
+    if name != "auto":
+        return None if name == "none" else name
+    words = {a.lower() for a in argv}
+    if "mutants" in words or any(a.endswith("cargo-mutants") for a in words):
+        return "cargo-mutants"
+    if "deny" in words or any(a.endswith("cargo-deny") for a in words):
+        return "cargo-deny"
+    return None
+
+
+def read_record(repo: Path, rel: str, records_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """A record file, only if it lies in `records_dir` (this feature's `security/records/`)."""
+    p = (repo / rel).resolve()
+    if records_dir is not None and not p.is_relative_to(records_dir.resolve()):
+        return None
+    if p.suffix != ".json" or not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def record_current(rec: Dict[str, Any], state: Dict[str, Any]) -> bool:
+    """Whether a record proves something about the code as it is now: taken at HEAD on the same tree (both clean,
+    or both modified with the same digest). A CI record proves a pushed commit, so it is current only while both
+    it and the working tree are clean."""
+    if not state.get("commit") or rec.get("commit") != state["commit"]:
+        return False
+    if rec.get("kind") == "ci":
+        return not rec.get("dirty") and not state.get("dirty")
+    if not rec.get("dirty") and not state.get("dirty"):
+        return True
+    return bool(rec.get("dirty") and state.get("dirty") and rec.get("worktree_digest") == state.get("digest"))
+
+
+def records_for(paths: Paths, rid: str, state: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Recorded runs for a requirement, newest first, with whether each still describes the working tree."""
+    if not paths.security or not (paths.security / RECORDS_DIR).is_dir():
+        return []
+    state = state if state is not None else worktree_state(paths.repo)
+    out = []
+    for f in sorted((paths.security / RECORDS_DIR).glob(f"{rid}-*.json"), reverse=True):
+        rel = f.relative_to(paths.repo).as_posix()
+        rec = read_record(paths.repo, rel, paths.security / RECORDS_DIR) or {}
+        if rec.get("requirement") != rid:
+            continue
+        out.append({"path": rel, "kind": rec.get("kind"), "passed": rec.get("passed"), "exit_code": rec.get("exit_code"),
+                    "commit": rec.get("commit"), "dirty": bool(rec.get("dirty")), "current": record_current(rec, state),
+                    "recorded_at": rec.get("recorded_at"), "command": rec.get("command"), "ci_url": rec.get("ci_url"),
+                    "adapter": rec.get("adapter"), "summary": rec.get("summary")})
+    return out
+
+
+def run_record(paths: Paths, rid: str, argv: Sequence[str], adapter: str = "auto", ci_url: Optional[str] = None,
+               result: Optional[str] = None, keep_output: bool = True, timeout: Optional[float] = None) -> Tuple[Path, Dict[str, Any]]:
+    """Run `argv` once in the repository root (or record a CI run) and store the outcome as evidence."""
+    if not argv and not ci_url:
+        raise SystemExit("attacktree: record needs a command after `--`, or --ci-url")
+    if ci_url and not argv and result not in ("pass", "fail"):
+        raise SystemExit("attacktree: a CI record needs --result pass|fail (what the run at --ci-url concluded)")
+    stamp = now_iso()
+    state = worktree_state(paths.repo)
+    rec: Dict[str, Any] = {"requirement": rid, "kind": "command" if argv else "ci", "recorded_at": stamp,
+                           "commit": state["commit"], "dirty": state["dirty"]}
+    if state["dirty"]:
+        rec["worktree_digest"] = state["digest"]
+        rec["changed"] = state["changed"][:MAX_LISTED_CHANGES]
+        rec["changed_total"] = len(state["changed"])
+    if ci_url:
+        rec["ci_url"] = ci_url
+    if argv:
+        start = _dt.datetime.now(_dt.timezone.utc)
+        started = start.timestamp() - 1  # filesystem mtime granularity
+        try:
+            proc = subprocess.run(list(argv), cwd=str(paths.repo), capture_output=True, text=True,
+                                  errors="replace", timeout=timeout)
+            code, so, se = proc.returncode, proc.stdout, proc.stderr
+        except FileNotFoundError:
+            raise SystemExit(f"attacktree: command not found: {argv[0]}") from None
+        except subprocess.TimeoutExpired as exc:
+            def text(b: Any) -> str:
+                return b.decode(errors="replace") if isinstance(b, bytes) else (b or "")
+            code, so, se = 124, text(exc.stdout), text(exc.stderr) + f"\n[attacktree: timed out after {timeout}s]"
+        rec.update({"command": list(argv), "exit_code": code,
+                    "duration_s": round((_dt.datetime.now(_dt.timezone.utc) - start).total_seconds(), 3)})
+        name = pick_adapter(adapter, argv)
+        if name and name not in ADAPTERS:
+            raise SystemExit(f"attacktree: unknown adapter {name} (available: {', '.join(ADAPTERS)}, none, auto)")
+        verdict = ADAPTERS[name](paths.repo, argv, code, so, se, started) if name else {"passed": code == 0, "summary": {}}
+        rec.update({"adapter": name, "passed": bool(verdict["passed"]) and (result != "fail"), "summary": verdict["summary"]})
+        if keep_output:
+            rec["stdout"], rec["stdout_truncated"] = _tail(so, MAX_RECORD_OUTPUT)
+            rec["stderr"], rec["stderr_truncated"] = _tail(se, MAX_RECORD_OUTPUT)
+    else:
+        rec["passed"] = result == "pass"
+    out = paths.security / RECORDS_DIR / f"{rid}-{stamp.replace(':', '').replace('-', '')}.json"
+    n = 2
+    while out.exists():
+        out = out.with_name(f"{rid}-{stamp.replace(':', '').replace('-', '')}-{n}.json")
+        n += 1
+    write_text(out, json.dumps(rec, indent=2) + "\n")
+    return out, rec
 
 
 def converge_scan(paths: Paths, cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -1891,12 +3534,18 @@ def converge_scan(paths: Paths, cfg: Dict[str, Any]) -> Dict[str, Any]:
     for v in view.get("verification") or []:
         ver.setdefault(v.get("requirement"), []).append(v)
     items = []
+    cr_index = requirement_index(paths.repo)
+    state = worktree_state(paths.repo)
+    sources = test_sources(paths.repo, cfg) if evidence_markers(cfg, paths.repo) else []
+    required = cargo_required_features(paths.repo)
     for r in sorted(model.get("requirements") or [], key=lambda x: x["id"]):
         touch = sorted({t for c in r.get("controls") or [] for t in (ctrls.get(c, {}).get("touchpoints") or [])})
         validation = [s for c in r.get("controls") or [] for s in (ctrls.get(c, {}).get("validation") or [])]
         rt = tasks_for_requirement(tasks, r)
         items.append({
             "id": r["id"], "statement": r.get("statement"), "priority": r.get("priority", "P2"),
+            "method": r.get("method") or "test",
+            "records": records_for(paths, r["id"], state),
             "acceptance": r.get("acceptance") or [], "controls": r.get("controls") or [],
             "control_status": {c: ctrls.get(c, {}).get("status") for c in r.get("controls") or []},
             "probabilistic": any(ctrls.get(c, {}).get("probabilistic") for c in r.get("controls") or []),
@@ -1904,31 +3553,51 @@ def converge_scan(paths: Paths, cfg: Dict[str, Any]) -> Dict[str, Any]:
             "tasks": [{"id": t["id"], "done": t["done"], "text": t["text"]} for t in rt],
             "all_tasks_done": bool(rt) and all(t["done"] for t in rt),
             "existing_verification": ver.get(r["id"], []),
-            "evidence": find_evidence(paths.repo, r["id"], cfg, touch),
+            "evidence": find_evidence(paths.repo, r["id"], cfg, touch,
+                                      feature=paths.feature.name if paths.feature else None,
+                                      other_features=features_defining(paths.repo, r["id"], exclude=paths.feature,
+                                                                       index=cr_index),
+                                      named_paths=named_evidence(paths.repo, r, tasks, cfg),
+                                      sources=sources, required_features=required),
         })
     findings, metrics = run_checks(paths, cfg)
     profiles = load_profiles((model.get("attacktree") or {}).get("profiles") or cfg.get("profiles") or ["default"])
-    sim = simulate(view, cfg, scales_of(profiles), scenario="verified", with_monte_carlo=False) if not any(f.check in ("A1", "A2") for f in findings) else None
+    sim = (simulate(view, cfg, scales_of(profiles), scenario="verified", with_monte_carlo=False)
+           if not any(f.check in ("A1", "A2") for f in findings) else None)
+    notes = []
+    gated = sorted({f for it in items for g in it["evidence"]["feature_gated"] for f in g["features"]})
+    command = str((cfg.get("verification") or {}).get("test_command") or "")
+    if gated and not re.search(r"--all-features|--features|(?<!\S)-F(?!\S)", command):
+        notes.append(f"evidence is gated on Cargo feature(s) {', '.join(gated)}: `cargo test` without --all-features "
+                     "(or --features) skips those tests silently; run them with the features enabled before judging "
+                     + ("(verification.test_command does not enable them)" if command else "them"))
     return {
         "feature": paths.feature.name if paths.feature else None,
-        "commit": git(["rev-parse", "--short", "HEAD"], paths.repo),
+        "commit": state["commit"],
+        "worktree": {"state": "modified" if state["dirty"] else "clean", "digest": state["digest"],
+                     "changed": state["changed"][:MAX_LISTED_CHANGES], "changed_total": len(state["changed"])},
         "requirements": items,
         "residual_with_verified_controls": {g["id"]: {"likelihood": g["likelihood"], "risk": g["risk"]} for g in (sim or {}).get("goals", [])},
         "blocking_goals": (sim or {}).get("blocking_goals", []),
         "decisions": model.get("decisions") or [],
         "check_findings": [f.as_dict() for f in findings],
-        "metrics": metrics,
+        "metrics": metrics, "notes": notes,
+        "evidence_markers": evidence_markers(cfg, paths.repo),
         "config": {"verification": cfg.get("verification") or {}, "enforcement": cfg.get("enforcement", "warn"),
                    "block_on": (cfg.get("risk") or {}).get("block_on") or ["critical"],
-                   "config_file": str(paths.repo / ".specify" / "extensions" / "attacktree" / "attacktree-config.yml")},
-        "verdict_schema": {"requirement": "CR-###", "verdict": "verified | implemented-unverified | partial | missing",
-                            "method": "test | review | scan | simulation | manual | evidence", "evidence": "path::test or record",
-                            "result": "pass | fail | partial | inconclusive", "bypass_rate": "0-100, optional, measured bypass of a probabilistic control",
-                            "justification": "one sentence"},
+                   "config_file": str(paths.repo / CONFIG_DIR / CONFIG_FILES[0])},
+        "verdict_schema": {"requirement": "CR-###",
+                           "verdict": "verified | pending-ci | implemented-unverified | partial | missing",
+                           "method": "test | review | scan | simulation | ci | manual | evidence",
+                           "evidence": "path::test, or a security/records/ file for scan, simulation, and ci",
+                           "result": "pass | fail | partial | inconclusive | pending",
+                           "bypass_rate": "0-100, optional, measured bypass of a probabilistic control",
+                           "justification": "one sentence"},
     }
 
 
 def open_convergence_tasks(tasks_text: str) -> Dict[str, List[str]]:
+    """Unchecked tasks inside any '## Phase N: Control Convergence' section, keyed by CR id and goal id."""
     reqs: List[str] = []
     goals: List[str] = []
     in_section = False
@@ -1953,20 +3622,46 @@ def next_phase_number(tasks_text: str) -> int:
 
 
 def next_task_id(tasks: List[Dict[str, Any]], tasks_text: str) -> int:
-    ids = [int(t["id"][1:]) for t in tasks] + [int(n) for n in re.findall(r"\bT(\d{3,})\b", tasks_text)]
+    """Next free task number; suffixed ids such as T006a count by their digits."""
+    ids = [int(TASK_NUM_RE.match(t["id"]).group(1)) for t in tasks] + [int(n) for n in TASK_NUM_RE.findall(tasks_text)]
     return (max(ids) + 1) if ids else 1
 
 
-RESULT_FOR_VERDICT = {"verified": "pass", "implemented-unverified": "inconclusive", "partial": "partial", "missing": "fail"}
+VERDICT_KEYS = {"requirement", "verdict", "method", "evidence", "result", "bypass_rate", "justification"}
+VERDICTS = ("verified", "pending-ci", "implemented-unverified", "partial", "missing")
+RESULT_FOR_VERDICT = {"verified": "pass", "pending-ci": "pending", "implemented-unverified": "inconclusive",
+                      "partial": "partial", "missing": "fail"}
 
 
-def latest_verification(model: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    latest: Dict[str, Dict[str, Any]] = {}
-    for v in model.get("verification") or []:
-        rid = v.get("requirement")
-        if rid and (rid not in latest or str(v.get("verified_at", "")) >= str(latest[rid].get("verified_at", ""))):
-            latest[rid] = v
-    return latest
+def check_record_verdict(paths: Paths, rid: str, need: str, verdict: str, evidence: str, state: Dict[str, Any]) -> None:
+    """A `scan`, `simulation`, or `ci` requirement is decided by a record under this feature's security/records/.
+    Refuses with the reason the cited record does not qualify."""
+    cited = evidence_path(evidence)
+    rec = read_record(paths.repo, cited, paths.security / RECORDS_DIR)
+    record_cmd = f"`attacktree.sh record --requirement {rid} -- <command>`"
+    ci_cmd = f"`attacktree.sh record --requirement {rid} --ci-url <run-url> --result pass`"
+    head = f"attacktree: {rid} (method: {need}) cannot be '{verdict}' by {cited}: "
+    if rec is None:
+        where = paths.security.relative_to(paths.repo).as_posix() + "/" + RECORDS_DIR + "/"
+        raise SystemExit(head + f"it is not a record file under {where}; run "
+                         + (ci_cmd if need == "ci" and verdict == "verified" else record_cmd) + " and cite the file")
+    if rec.get("requirement") != rid:
+        raise SystemExit(head + f"the record is for {rec.get('requirement')}")
+    if not rec.get("passed"):
+        raise SystemExit(head + "the recorded run failed" + (f" (exit {rec['exit_code']})" if "exit_code" in rec else ""))
+    if need == "ci" and verdict == "verified" and (rec.get("kind") != "ci" or not rec.get("ci_url")):
+        raise SystemExit(head + "it is a command record (kind: command); method: ci needs a CI record (" + ci_cmd
+                         + "). Before the first push, judge it 'pending-ci' with this record, or change the "
+                         "requirement's method to scan if a local run is the proof you want")
+    if verdict == "pending-ci" and rec.get("kind") != "command":
+        raise SystemExit(head + "'pending-ci' cites a passing command record of the CI command; a CI record "
+                         "already proves the requirement: judge it 'verified'")
+    if not record_current(rec, state):
+        why = ("it was taken on a modified tree that differs from the current one" if rec.get("dirty")
+               and rec.get("commit") == state.get("commit") else
+               f"it was taken at {rec.get('commit')}{' on a modified tree' if rec.get('dirty') else ''}, the tree is "
+               f"now {describe_worktree(state).replace('`', '')}")
+        print(f"note: {rid}'s record is not current: {why}; re-record it before relying on it", file=sys.stderr)
 
 
 def converge_apply(paths: Paths, cfg: Dict[str, Any], verdicts_path: Path, commit: Optional[str],
@@ -1981,24 +3676,64 @@ def converge_apply(paths: Paths, cfg: Dict[str, Any], verdicts_path: Path, commi
         unknown = [r for r in only if r not in reqs]
         if unknown:
             raise SystemExit(f"attacktree: --only names unknown requirement(s): {', '.join(unknown)}")
-        outside = [v.get("requirement") for v in verdicts if v.get("requirement") not in only]
+        outside = [v.get("requirement") for v in verdicts if isinstance(v, dict) and v.get("requirement") not in only]
         if outside:
-            raise SystemExit(f"attacktree: verdicts outside --only scope: {', '.join(outside)}")
+            raise SystemExit(f"attacktree: verdicts outside --only scope: {', '.join(map(str, outside))}")
     previous = latest_verification(model)
-    commit = commit or git(["rev-parse", "--short", "HEAD"], paths.repo) or "unknown"
+    state = worktree_state(paths.repo)
+    commit = commit or state["commit"] or "unknown"
     stamp = now_iso()
     existing_ids = {v.get("id") for v in model.get("verification") or []}
     results: Dict[str, Dict[str, Any]] = {}
     ctrls = index_by_id(model.get("controls"))
+    tasks_now = parse_tasks(paths.tasks)
     for v in verdicts:
+        if not isinstance(v, dict):
+            raise SystemExit(f"attacktree: verdict {v!r} is not a mapping")
+        extra = sorted(set(v) - VERDICT_KEYS)
+        if extra:
+            raise SystemExit(f"attacktree: verdict for {v.get('requirement')} has unknown key(s) {', '.join(extra)} "
+                             f"(allowed: {', '.join(sorted(VERDICT_KEYS))}); an unquoted ': ' or ',' in free text "
+                             "splits it, so quote the justification")
         rid = v.get("requirement")
         if rid not in reqs:
             raise SystemExit(f"attacktree: verdict references unknown requirement {rid}")
         verdict = v.get("verdict")
-        if verdict not in RESULT_FOR_VERDICT:
-            raise SystemExit(f"attacktree: invalid verdict '{verdict}' for {rid}")
-        if verdict == "verified" and not v.get("evidence"):
-            raise SystemExit(f"attacktree: {rid} cannot be 'verified' without an evidence pointer")
+        if verdict not in VERDICTS:
+            raise SystemExit(f"attacktree: invalid verdict '{verdict}' for {rid} (one of: {', '.join(VERDICTS)})")
+        need = reqs[rid].get("method") or "test"
+        if verdict == "pending-ci" and need != "ci":
+            raise SystemExit(f"attacktree: {rid}: 'pending-ci' is only for a requirement with method: ci (this one is "
+                             f"{need})")
+        if v.get("result") and (v["result"] == "pass") != (verdict == "verified"):
+            raise SystemExit(f"attacktree: {rid}: result '{v['result']}' contradicts verdict '{verdict}' "
+                             "(only a verified requirement passes; omit `result` to derive it)")
+        if v.get("result") and (v["result"] == "pending") != (verdict == "pending-ci"):
+            raise SystemExit(f"attacktree: {rid}: result '{v['result']}' contradicts verdict '{verdict}' "
+                             "(result 'pending' belongs to verdict 'pending-ci' and only to it; omit `result` to derive it)")
+        if v.get("bypass_rate") is not None and (not isinstance(v["bypass_rate"], int) or isinstance(v["bypass_rate"], bool)
+                                                 or not 0 <= v["bypass_rate"] <= 100):
+            raise SystemExit(f"attacktree: {rid}: bypass_rate must be an integer 0–100 (a measured percentage)")
+        if verdict in ("verified", "pending-ci") and not v.get("evidence"):
+            raise SystemExit(f"attacktree: {rid} cannot be '{verdict}' without an evidence pointer")
+        evidence_digest = None
+        if verdict in ("verified", "pending-ci") and need in RECORD_METHODS and paths.security:
+            check_record_verdict(paths, rid, need, verdict, str(v.get("evidence")), state)
+        if verdict == "verified" and paths.feature is not None:
+            cited = evidence_path(v.get("evidence"))
+            ev = find_evidence(paths.repo, rid, cfg, [], feature=paths.feature.name,
+                               other_features=features_defining(paths.repo, rid, exclude=paths.feature),
+                               named_paths=named_evidence(paths.repo, reqs[rid], tasks_now, cfg))
+            clash = next((a for a in ev["ambiguous_test_files"] if a["path"] == cited), None)
+            if clash:
+                raise SystemExit(f"attacktree: {rid} cannot be 'verified' by {cited}: its bare {rid} marker is also "
+                                 f"defined in {', '.join(clash['also_defined_in'])}; qualify it as {ev['marker']}")
+            foreign = next((a for a in ev["other_feature_test_files"] if a["path"] == cited), None)
+            if foreign:
+                raise SystemExit(f"attacktree: {rid} cannot be 'verified' by {cited}: it is marked for "
+                                 f"{', '.join(foreign['features'])}, not {paths.feature.name}")
+        if verdict in ("verified", "pending-ci"):
+            evidence_digest = check_evidence_pointer(paths.repo, rid, str(v.get("evidence")))
         n = 1
         vid = f"verification.{rid.lower()}.{stamp[:10]}"
         while vid in existing_ids:
@@ -2007,7 +3742,12 @@ def converge_apply(paths: Paths, cfg: Dict[str, Any], verdicts_path: Path, commi
         existing_ids.add(vid)
         entry = {"id": vid, "requirement": rid, "method": v.get("method", "evidence"), "evidence": v.get("evidence") or "none",
                  "result": v.get("result") or RESULT_FOR_VERDICT[verdict], "verdict": verdict,
-                 "justification": v.get("justification", ""), "verified_at": stamp, "commit": commit}
+                 "justification": v.get("justification", ""), "verified_at": stamp, "commit": commit,
+                 "worktree": "modified" if state["dirty"] else "clean"}
+        if state["dirty"]:
+            entry["worktree_digest"] = state["digest"]
+        if evidence_digest:
+            entry["evidence_sha256"] = evidence_digest
         if v.get("bypass_rate") is not None:
             entry["bypass_rate"] = int(v["bypass_rate"])
             for c in reqs[rid].get("controls") or []:
@@ -2040,14 +3780,14 @@ def converge_apply(paths: Paths, cfg: Dict[str, Any], verdicts_path: Path, commi
         if rids and all(results.get(r, {}).get("verdict") == "verified" for r in rids):
             c["status"] = "verified"
             methods = {results[r].get("method") for r in rids}
-            best = max((EVIDENCE_FOR_METHOD.get(m, "lab-validated") for m in methods),
-                       key=lambda e: ["assumed", "design-reviewed", "lab-validated", "end-to-end-validated", "regression-tested"].index(e))
+            best = max((EVIDENCE_FOR_METHOD.get(m, "lab-validated") for m in methods), key=EVIDENCE_LEVELS.index)
             c["evidence"] = best if c.get("evidence") != "regression-tested" else "regression-tested"
         elif c.get("status") == "verified":
             c["status"] = "implemented"
-            c["evidence"] = "design-reviewed" if any(results.get(r, {}).get("verdict") == "implemented-unverified" for r in rids) else "assumed"
+            c["evidence"] = "design-reviewed" if any(results.get(r, {}).get("verdict") in ("implemented-unverified", "pending-ci")
+                                                     for r in rids) else "assumed"
         elif rids and c.get("status") in ("proposed", "planned") and any(
-                results.get(r, {}).get("verdict") in ("verified", "implemented-unverified", "partial") for r in rids):
+                results.get(r, {}).get("verdict") in ("verified", "pending-ci", "implemented-unverified", "partial") for r in rids):
             c["status"] = "implemented"  # evidence of code at the touchpoint moves the roadmap forward
             c["evidence"] = "design-reviewed"
 
@@ -2060,33 +3800,58 @@ def converge_apply(paths: Paths, cfg: Dict[str, Any], verdicts_path: Path, commi
     for g in model.get("goals") or []:
         if g.get("status") == "retired":
             continue
-        snap = next((s for s in sim["goals"] if s["id"] == g["id"]), None)
+        snap = next((x for x in sim["goals"] if x["id"] == g["id"]), None)
         if g["id"] in decided:  # an expired decision no longer holds the status
             g["status"] = decided[g["id"]].get("status")
         elif snap and not snap["unknown"] and snap["path_count"] > 0 and snap["risk"] not in block_on and snap["uncontrolled_paths"] == 0:
             g["status"] = "mitigated"
         else:
             g["status"] = "open"
-    open_blocking = sim["blocking_goals"]
     expired = [d["id"] for d in model.get("decisions") or [] if str(d.get("expires", "9999")) < str(today())]
-    unverified = sorted(r for r, v in results.items() if v.get("verdict") != "verified"
-                        and not (reqs[r].get("controls") and all(ctrls.get(c, {}).get("status") == "rejected" for c in reqs[r]["controls"])))
-    recorded = {x.get("path"): x.get("sha256") for x in (model.get("attacktree") or {}).get("sources") or []}
-    drift = [s["path"] + ("" if recorded.get(s["path"]) else " (never hashed: re-run the model command)")
-             for s in sources_for(paths) if recorded.get(s["path"]) != s["sha256"]]
-    converged = not open_blocking and not unverified and not expired and not drift
-    write_text(paths.model, dump_yaml(model))
 
+    # A requirement is covered by a decision when every goal or node its controls attach to is accepted or
+    # transferred by an unexpired decision (or lies under such a node). Partial coverage never covers.
+    tree = Tree(view)
+    live_targets = {d.get("target") for d in active_decisions(model) if d.get("status") in ("accepted", "transferred")}
+
+    def target_decided(t: str) -> bool:
+        return t in live_targets or any(a in live_targets for a in tree.ancestors(t))
+
+    def covered_by_decision(rid: str) -> bool:
+        targets = {t for c in reqs[rid].get("controls") or [] for t in (ctrls.get(c, {}).get("nodes") or [])}
+        return bool(targets) and all(target_decided(t) for t in targets)
+
+    rejected_only = {r for r in reqs if reqs[r].get("controls")
+                     and all(ctrls.get(c, {}).get("status") == "rejected" for c in reqs[r]["controls"])}
+    not_verified = [r for r, v in results.items() if v.get("verdict") != "verified" and r not in rejected_only]
+    risk_accepted = sorted(r for r in not_verified if covered_by_decision(r))
+    pending_ci = sorted(r for r in not_verified if r not in risk_accepted and results[r].get("verdict") == "pending-ci")
+    unverified = sorted(r for r in not_verified if r not in risk_accepted and r not in pending_ci)
+    # A goal that would stop blocking once the CI runs are recorded waits on CI: it stays open but gets no task.
+    waiting_ctrls = sorted(cid for cid, rids in req_by_ctrl.items()
+                           if ctrls.get(cid, {}).get("status") != "rejected" and rids
+                           and all(results.get(r, {}).get("verdict") in ("verified", "pending-ci") for r in rids)
+                           and any(r in pending_ci for r in rids))
+    awaiting_ci: List[str] = []
+    if waiting_ctrls and sim["blocking_goals"]:
+        after_ci = simulate(view, cfg, scales, scenario="verified", apply=waiting_ctrls, with_monte_carlo=False)
+        awaiting_ci = [g for g in sim["blocking_goals"] if g not in after_ci["blocking_goals"]]
+    open_blocking = [g for g in sim["blocking_goals"] if g not in awaiting_ci]
+    drift_details = source_drift(paths, model)
+    drift = [d["path"] for d in drift_details]
+    settled = not open_blocking and not unverified and not expired and not drift
+    status = ("CONVERGED" if not pending_ci else "PENDING CI") if settled else "NOT CONVERGED"
+
+    # append remediation tasks — idempotent: a gap that already has an open convergence task is not duplicated
     appended: List[str] = []
     already_open: List[str] = []
     if paths.tasks and paths.tasks.exists() and (unverified or open_blocking):
         text = paths.tasks.read_text(encoding="utf-8")
-        tasks = parse_tasks(paths.tasks)
         open_conv = open_convergence_tasks(text)
         pending_reqs = [rid for rid in unverified if rid not in open_conv["requirements"]]
         pending_goals = [g for g in open_blocking if g not in open_conv["goals"]]
         already_open = sorted(set(unverified) & set(open_conv["requirements"])) + [g for g in open_blocking if g in open_conv["goals"]]
-        tid = next_task_id(tasks, text)
+        tid = next_task_id(tasks_now, text)
         phase = next_phase_number(text)
         lines = ["", f"## Phase {phase}: Control Convergence", "",
                  f"**Purpose**: Close control gaps found by AttackTree converge on {stamp[:10]} (commit {commit}).", ""]
@@ -2094,11 +3859,23 @@ def converge_apply(paths: Paths, cfg: Dict[str, Any], verdicts_path: Path, commi
             v = results[rid]
             req = reqs[rid]
             touch = sorted({p for c in req.get("controls") or [] for p in (ctrls.get(c, {}).get("touchpoints") or [])})
-            what = {"missing": "Implement", "partial": "Complete", "implemented-unverified": "Add a test for"}.get(v.get("verdict"), "Address")
+            method = req.get("method") or "test"
+            proof = {"ci": "Run the CI check locally and record it for", "scan": "Run the check and record it for",
+                     "simulation": "Run the attack simulation and record it for"}.get(method, "Add a test for")
+            what = {"missing": "Implement", "partial": "Complete", "implemented-unverified": proof}.get(v.get("verdict"), "Address")
             where = f" — touchpoints: {', '.join(touch)}" if touch else ""
             why = f"; {v.get('justification')}" if v.get("justification") else ""
             statement = str(req.get("statement", "")).rstrip(".")
-            lines.append(f"- [ ] T{tid:03d} [{rid}] {what} {rid} ({statement}){where} [converge: {v.get('verdict')}{why}]")
+            if method == "ci":
+                mark = (f"; `attacktree.sh record --requirement {rid} -- <the CI command>` (judged pending-ci until "
+                        f"`record --requirement {rid} --ci-url <run-url> --result pass` replaces it after the push)")
+            elif method in ("scan", "simulation"):
+                mark = f"; `attacktree.sh record --requirement {rid} -- <command>`"
+            elif paths.feature and evidence_markers(cfg, paths.repo):
+                mark = f"; mark its test `{feature_marker(paths.repo, paths.feature.name, rid)}`"
+            else:
+                mark = "; name the test path in this task" + (f" and cover it in {touch[0]}" if touch else "")
+            lines.append(f"- [ ] T{tid:03d} [{rid}] {what} {rid} ({statement}){where}{mark} [converge: {v.get('verdict')}{why}]")
             appended.append(f"T{tid:03d}")
             tid += 1
         for gid in pending_goals:
@@ -2108,19 +3885,27 @@ def converge_apply(paths: Paths, cfg: Dict[str, Any], verdicts_path: Path, commi
         if appended:
             paths.tasks.write_text(text.rstrip("\n") + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
 
+    # Written after the tasks append: a failure above leaves the tree untouched, so a re-run starts clean.
+    write_text(paths.model, dump_yaml(model))
+
     summary = {
-        "feature": paths.feature.name if paths.feature else None, "commit": commit, "timestamp": stamp,
-        "status": "CONVERGED" if converged else "NOT CONVERGED",
-        "goals": {"total": len(active(model.get("goals"))), "open_blocking": open_blocking,
+        "feature": paths.feature.name if paths.feature else None, "feature_source": FEATURE_SOURCE["how"],
+        "commit": commit, "timestamp": stamp, "status": status,
+        "worktree": {"state": "modified" if state["dirty"] else "clean", "digest": state["digest"],
+                     "changed": state["changed"][:MAX_LISTED_CHANGES], "changed_total": len(state["changed"])},
+        "goals": {"total": len(active(model.get("goals"))), "open_blocking": open_blocking, "pending_ci": awaiting_ci,
                   "residual": {g["id"]: {"likelihood": g["likelihood"], "risk": g["risk"]} for g in sim["goals"]}},
         "controls": {"verified": sorted(c for c, x in ctrls.items() if x.get("status") == "verified")},
         "requirements": {"total": len(reqs),
                          "verified": sorted(r for r, v in results.items() if v.get("verdict") == "verified"),
                          "implemented_unverified": sorted(r for r, v in results.items() if v.get("verdict") == "implemented-unverified"),
                          "partial": sorted(r for r, v in results.items() if v.get("verdict") == "partial"),
-                         "missing": sorted(r for r, v in results.items() if v.get("verdict") == "missing")},
-        "expired_decisions": expired, "drift": drift, "appended_tasks": appended, "already_open_tasks_for": already_open,
-        "verdicts": {r: {k: v.get(k) for k in ("verdict", "method", "evidence", "justification")} for r, v in results.items()},
+                         "missing": sorted(r for r, v in results.items() if v.get("verdict") == "missing"),
+                         "pending_ci": pending_ci, "risk_accepted": risk_accepted},
+        "expired_decisions": expired, "drift": drift, "drift_details": drift_details,
+        "appended_tasks": appended, "already_open_tasks_for": already_open,
+        "verdicts": {r: {k: v.get(k) for k in ("verdict", "method", "evidence", "justification", "commit", "worktree",
+                                               "evidence_sha256") if v.get(k) is not None} for r, v in results.items()},
     }
     if paths.security:
         write_text(paths.security / "attacktree-convergence-report.json", json.dumps(summary, indent=2) + "\n")
@@ -2128,20 +3913,50 @@ def converge_apply(paths: Paths, cfg: Dict[str, Any], verdicts_path: Path, commi
     return summary
 
 
+def summary_worktree(s: Dict[str, Any]) -> Dict[str, Any]:
+    w = s.get("worktree") or {}
+    return {"commit": s.get("commit"), "dirty": w.get("state") == "modified", "changed": w.get("changed") or [],
+            "count": w.get("changed_total", len(w.get("changed") or [])), "digest": w.get("digest")}
+
+
+def drift_lines(s: Dict[str, Any], indent: str) -> List[str]:
+    out = []
+    for d in s.get("drift_details") or []:
+        what = ": " + ", ".join(d["sections"]) if d.get("sections") else ""
+        out.append(f"{indent}{d['path']}{what}. {d['advice']}")
+    return out
+
+
 def convergence_md(s: Dict[str, Any]) -> str:
     r = s["requirements"]
-    L = [f"## Control Convergence — {s.get('feature')}", "", f"Commit `{s.get('commit')}` · {s.get('timestamp')}", "",
-         "| Metric | Value |", "|---|---|",
-         f"| Goals (active) | {s['goals']['total']} |",
-         f"| Goals at blocking residual risk (verified controls only) | {len(s['goals']['open_blocking'])} {', '.join(s['goals']['open_blocking'])} |",
-         f"| Control requirements | {r['total']} |",
-         f"| verified | {len(r['verified'])} |",
-         f"| implemented, unverified | {len(r['implemented_unverified'])} {', '.join(r['implemented_unverified'])} |",
-         f"| partial | {len(r['partial'])} {', '.join(r['partial'])} |",
-         f"| missing | {len(r['missing'])} {', '.join(r['missing'])} |",
-         f"| Expired decisions | {len(s['expired_decisions'])} {', '.join(s['expired_decisions'])} |",
-         f"| Source drift | {', '.join(s['drift']) or 'none'} |",
-         "", f"**Status: {s['status']}**", ""]
+    w = s.get("worktree") or {}
+    L = [f"## Control Convergence — {s.get('feature')}", "",
+         f"Judged on {describe_worktree(summary_worktree(s))} · {s.get('timestamp')}", ""]
+    if w.get("state") == "modified":
+        listed = w.get("changed") or []
+        more = w.get("changed_total", len(listed)) - len(listed)
+        L += ["The verdicts describe the working tree, not the commit alone. Paths that differ from it "
+              f"(digest `{w.get('digest')}`):", ""]
+        L += [f"- `{c}`" for c in listed] + ([f"- … and {more} more"] if more > 0 else []) + [""]
+    L += ["| Metric | Value |", "|---|---|",
+          f"| Goals (active) | {s['goals']['total']} |",
+          f"| Goals at blocking residual risk (verified controls only) | {len(s['goals']['open_blocking'])} {', '.join(s['goals']['open_blocking'])} |",
+          f"| Goals waiting only on CI | {len(s['goals'].get('pending_ci', []))} {', '.join(s['goals'].get('pending_ci', []))} |",
+          f"| Control requirements | {r['total']} |",
+          f"| verified | {len(r['verified'])} |",
+          f"| pending CI (passing local run of the CI command) | {len(r.get('pending_ci', []))} {', '.join(r.get('pending_ci', []))} |",
+          f"| implemented, unverified | {len(r['implemented_unverified'])} {', '.join(r['implemented_unverified'])} |",
+          f"| partial | {len(r['partial'])} {', '.join(r['partial'])} |",
+          f"| missing | {len(r['missing'])} {', '.join(r['missing'])} |",
+          f"| covered by decision (not blocking) | {len(r.get('risk_accepted', []))} {', '.join(r.get('risk_accepted', []))} |",
+          f"| Expired decisions | {len(s['expired_decisions'])} {', '.join(s['expired_decisions'])} |",
+          f"| Planning drift (spec.md, plan.md, OTM) | {', '.join(s['drift']) or 'none'} |",
+          "", f"**Status: {s['status']}**", ""]
+    if s.get("drift_details"):
+        L += ["Planning drift:", ""] + drift_lines(s, "- ") + [""]
+    if r.get("pending_ci"):
+        L += ["Pending CI: after the push, record each CI run: "
+              + "; ".join(f"`attacktree.sh record --requirement {rid} --ci-url <run-url> --result pass`" for rid in r["pending_ci"]), ""]
     if s["goals"]["residual"]:
         L += ["| Goal | Likelihood (verified controls) | Residual risk |", "|---|---|---|"]
         for gid, v in sorted(s["goals"]["residual"].items()):
@@ -2149,30 +3964,43 @@ def convergence_md(s: Dict[str, Any]) -> str:
         L.append("")
     if s["appended_tasks"]:
         L += [f"Appended tasks: {', '.join(s['appended_tasks'])}", ""]
-    L += ["| Requirement | Verdict | Method | Evidence | Justification |", "|---|---|---|---|---|"]
+    L += ["| Requirement | Verdict | Method | Evidence | Judged on | Justification |", "|---|---|---|---|---|---|"]
     for rid, v in sorted(s["verdicts"].items()):
-        L.append(f"| {rid} | {v.get('verdict')} | {v.get('method') or ''} | `{v.get('evidence') or ''}` | {md_escape(v.get('justification') or '')} |")
+        on = f"`{v.get('commit')}`" + (" + modified tree" if v.get("worktree") == "modified" else "") if v.get("commit") else ""
+        L.append(f"| {rid} | {v.get('verdict')} | {v.get('method') or ''} | `{v.get('evidence') or ''}` | {on} | "
+                 f"{md_escape(v.get('justification') or '')} |")
     return "\n".join(L) + "\n"
 
 
 def scoreboard(s: Dict[str, Any]) -> str:
     r = s["requirements"]
-    lines = [f"Control Convergence — {s.get('feature')}", "",
+    lines = [f"Control Convergence — {s.get('feature')} (from {s.get('feature_source', '?')})",
+             f"Judged on {describe_worktree(summary_worktree(s)).replace('`', '')}", "",
              f"Goals (active)                 {s['goals']['total']:>4}",
              f"  at blocking residual risk    {len(s['goals']['open_blocking']):>4}   {' '.join(s['goals']['open_blocking'])}".rstrip(),
+             f"  waiting on CI                {len(s['goals'].get('pending_ci', [])):>4}   {' '.join(s['goals'].get('pending_ci', []))}".rstrip(),
              f"Control requirements           {r['total']:>4}",
              f"  verified                     {len(r['verified']):>4}",
+             f"  pending CI                   {len(r.get('pending_ci', [])):>4}   {' '.join(r.get('pending_ci', []))}".rstrip(),
              f"  implemented, unverified      {len(r['implemented_unverified']):>4}   {' '.join(r['implemented_unverified'])}".rstrip(),
              f"  partial                      {len(r['partial']):>4}   {' '.join(r['partial'])}".rstrip(),
              f"  missing                      {len(r['missing']):>4}   {' '.join(r['missing'])}".rstrip(),
+             f"  covered by decision          {len(r.get('risk_accepted', [])):>4}   {' '.join(r.get('risk_accepted', []))}".rstrip(),
              f"Expired decisions              {len(s['expired_decisions']):>4}",
-             f"Source drift                   {'yes' if s['drift'] else 'no':>4}", "",
-             f"Status: {s['status']}"]
+             f"Planning drift                 {'yes' if s['drift'] else 'no':>4}   {' '.join(s['drift'])}".rstrip()]
+    lines += drift_lines(s, "  ")
+    lines += ["", f"Status: {s['status']}"]
+    if r.get("pending_ci"):
+        lines.append("Pending CI: everything else converged. After the push, record the CI run for "
+                     + ", ".join(r["pending_ci"]) + " (`attacktree.sh record --requirement CR-### --ci-url <run-url> --result pass`)")
     if s["appended_tasks"]:
         lines.append(f"Appended {len(s['appended_tasks'])} task(s) to tasks.md: {', '.join(s['appended_tasks'])}")
     if s.get("already_open_tasks_for"):
         lines.append(f"Open convergence tasks already exist for: {', '.join(s['already_open_tasks_for'])} (not duplicated)")
     return "\n".join(lines)
+
+
+EXIT_FOR_STATUS = {"CONVERGED": 0, "NOT CONVERGED": 1, "PENDING CI": 3}
 
 
 # --------------------------------------------------------------------------- CLI
@@ -2181,15 +4009,81 @@ def _model_scales(model: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
     return scales_of(load_profiles((model.get("attacktree") or {}).get("profiles") or cfg.get("profiles") or ["default"]))
 
 
+def validation_errors(model: Dict[str, Any], model_path: Path, cfg: Dict[str, Any]) -> List[str]:
+    """Schema, references and tree structure, baseline clashes, and a missing or outside baseline."""
+    errors = schema_validate(model)
+    if errors:
+        return errors  # reference checks on a malformed tree only repeat the schema errors
+    baseline = load_baseline(model, model_path)
+    return (reference_errors(merged_view(model, baseline), _model_scales(model, cfg)) + baseline_conflicts(model, baseline)
+            + baseline_missing(model, model_path))
+
+
 def cmd_paths(args: argparse.Namespace) -> int:
     p = get_paths(args)
     d = p.as_dict()
+    # paths runs first in every command, including the one that repairs a broken tree: never stop on a bad file.
+    model = read_yaml(p.model)[0] if p.model and p.model.exists() else None
+    problems = config_problems(p.repo, load_config(p.repo, strict=False), model if isinstance(model, dict) else None)
+    d["CONFIG_WARNINGS"] = [f"{summary} — {rec}" for _, _, summary, rec in problems]
+    for w in d["CONFIG_WARNINGS"]:
+        print(f"warning: {w}", file=sys.stderr)
     if args.json:
         print(json.dumps(d, indent=2))
     else:
         for k, v in d.items():
             print(f"{k}: {v}")
     return 0 if p.feature else 1
+
+
+def configured_baseline(repo: Path, cfg: Dict[str, Any]) -> Optional[Path]:
+    value = (cfg.get("model") or {}).get("baseline")
+    return (repo / value) if isinstance(value, str) and value else None
+
+
+def default_extends(p: Paths, cfg: Dict[str, Any]) -> Optional[str]:
+    """`extends` for a new feature tree: the configured baseline, relative to the feature, once it exists."""
+    base = configured_baseline(p.repo, cfg)
+    return os.path.relpath(base, p.feature).replace(os.sep, "/") if base and base.exists() and p.feature else None
+
+
+def note_missing_baseline(p: Paths, cfg: Dict[str, Any]) -> None:
+    base = configured_baseline(p.repo, cfg)
+    if base and not base.exists():
+        print(f"note: model.baseline is configured ({base.relative_to(p.repo).as_posix()}) but absent, so the tree gets "
+              "`extends: null`; run `attacktree.sh baseline init --link` to create and link it", file=sys.stderr)
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    repo = repo_of(args)
+    live = repo / CONFIG_DIR / CONFIG_FILES[0]
+    if args.action == "show":
+        cfg = load_config(repo)
+        print(json.dumps({"effective": cfg, "evidence_markers": evidence_markers(cfg, repo),
+                          "test_patterns": test_patterns(cfg),
+                          "files": [(CONFIG_DIR / n).as_posix() for n in CONFIG_FILES if (repo / CONFIG_DIR / n).exists()],
+                          "validator": "built-in (JSON Schema 2020-12 subset of schemas/attack-tree.schema.json)",
+                          "engine": VERSION}, indent=2, default=str))
+        return 0
+    if args.action == "restore":
+        backup = repo / CONFIG_BACKUP
+        if not backup.exists():
+            raise SystemExit(f"attacktree: no backup at {CONFIG_BACKUP.as_posix()}")
+        old, new = flatten_config(load_yaml(live) or {}) if live.exists() else {}, flatten_config(load_yaml(backup) or {})
+        for k in sorted(set(old) | set(new)):
+            if old.get(k) != new.get(k):
+                print(f"{k}: {old.get(k)!r} → {new.get(k)!r}")
+        if args.dry_run:
+            print("config restore: dry run, nothing written")
+            return 0
+        write_text(live, backup.read_text(encoding="utf-8"))
+        print(f"restored: {live.relative_to(repo).as_posix()} from {CONFIG_BACKUP.as_posix()}")
+    problems = config_problems(repo, load_config(repo, strict=False))
+    for sev, _where, summary, rec in problems:
+        print(f"{sev.upper()}: {summary} — {rec}")
+    if not problems:
+        print("config: no problems")
+    return 1 if any(SEVERITY_ORDER[sev] >= 1 for sev, *_ in problems) else 0
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -2200,11 +4094,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     if p.model.exists() and not args.force:
         print(f"exists: {p.model}")
         return 0
-    baseline_cfg = (cfg.get("model") or {}).get("baseline")
-    baseline = None
-    if baseline_cfg and (p.repo / baseline_cfg).exists():
-        baseline = Path(os.path.relpath(p.repo / baseline_cfg, p.feature)).as_posix()
-    model = empty_model(args.project_id or p.feature.name, args.name or p.feature.name, cfg.get("profiles") or ["default"], baseline)
+    note_missing_baseline(p, cfg)
+    model = empty_model(args.project_id or p.feature.name, args.name or p.feature.name, cfg.get("profiles") or ["default"],
+                        default_extends(p, cfg))
     model["attacktree"]["sources"] = sources_for(p)
     write_text(p.model, dump_yaml(model))
     print(f"created: {p.model}")
@@ -2232,11 +4124,15 @@ def cmd_seed(args: argparse.Namespace) -> int:
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
-    path = Path(args.model)
+    if args.model:
+        path = Path(args.model)
+    else:
+        p = get_paths(args)
+        if not p.feature:
+            raise SystemExit("attacktree: no feature directory found; pass a tree path or --feature-dir")
+        path = p.model
     model = load_model(path)
-    cfg = load_config(find_repo_root(path.parent))
-    errors = schema_validate(model)
-    errors += reference_errors(merged_view(model, load_baseline(model, path)), _model_scales(model, cfg))
+    errors = validation_errors(model, path, load_config(find_repo_root(path.parent), strict=False))
     if args.json:
         print(json.dumps({"valid": not errors, "errors": errors}, indent=2))
     else:
@@ -2251,21 +4147,170 @@ def cmd_merge(args: argparse.Namespace) -> int:
     if not p.feature:
         raise SystemExit("attacktree: no feature directory found; pass --feature-dir")
     cfg = load_config(p.repo)
-    incoming = load_model(Path(args.incoming))
-    existing = load_model(p.model) if p.model.exists() else empty_model(p.feature.name, p.feature.name, cfg.get("profiles") or ["default"], None)
-    merged, stats = merge_models(existing, incoming, p)
-    errors = schema_validate(merged) + reference_errors(merged_view(merged, load_baseline(merged, p.model)), _model_scales(merged, cfg))
+    incoming_path = Path(args.incoming) if args.incoming else p.security / (PATCH_FILE if args.patch else INCOMING_FILE)
+    if not incoming_path.exists():
+        raise SystemExit(f"attacktree: {incoming_path} not found")
+    incoming = normalize_acceptance(load_model(incoming_path))
+    removed: Set[str] = set()
+    notes: List[str] = []
+    if args.patch:
+        if not p.model.exists():
+            raise SystemExit("attacktree: merge --patch needs an existing attack-tree.yaml; run a full merge first")
+        existing = load_model(p.model)
+        incoming, removed, patch_errors = apply_patch(existing, incoming)
+        if patch_errors:
+            for e in patch_errors:
+                print(f"ERROR: {e}", file=sys.stderr)
+            print(f"attacktree: patch rejected, {len(patch_errors)} error(s); nothing was written", file=sys.stderr)
+            return 1
+    else:
+        if "remove" in incoming or "append" in incoming:
+            raise SystemExit("attacktree: `remove:` and `append:` are only valid in a patch; re-run with `merge --patch`")
+        if not p.model.exists():
+            note_missing_baseline(p, cfg)
+        existing = load_model(p.model) if p.model.exists() else empty_model(
+            p.feature.name, p.feature.name, cfg.get("profiles") or ["default"], default_extends(p, cfg))
+    merged, stats = merge_models(existing, incoming, p, removed, notes, record_sources=not args.patch or args.record_sources)
+    errors = validation_errors(merged, p.model, cfg)
     if errors and not args.allow_invalid:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
-        print(f"attacktree: merge rejected, {len(errors)} validation error(s); fix the incoming tree", file=sys.stderr)
+        print(f"attacktree: merge rejected, {len(errors)} validation error(s); nothing was written. Fix the incoming "
+              "tree (write free text in block style and quote it)", file=sys.stderr)
         return 1
     if args.dry_run:
         print(dump_yaml(merged))
     else:
         write_text(p.model, dump_yaml(merged))
-        print(f"merged: {p.model}")
+        print(f"{'patched' if args.patch else 'merged'}: {p.model}")
+    for n in notes:
+        print(f"note: {n}", file=sys.stderr)
     print(json.dumps(stats))
+    return 0
+
+
+def cmd_fmt(args: argparse.Namespace) -> int:
+    """Normalise an agent-written incoming tree, patch, or verdicts file: block style, acceptance sentences split,
+    unknown verdict keys reported."""
+    if args.file:
+        target = Path(args.file)
+    else:
+        p = get_paths(args)
+        if not p.security:
+            raise SystemExit("attacktree: no feature directory found; pass a file or --feature-dir")
+        target = next((p.security / n for n in (PATCH_FILE, INCOMING_FILE) if (p.security / n).exists()), None)
+        if target is None:
+            raise SystemExit(f"attacktree: no {PATCH_FILE} or {INCOMING_FILE} under {p.security}")
+    original = target.read_text(encoding="utf-8")
+    doc = load_yaml(target)
+    if not isinstance(doc, (dict, list)):
+        raise SystemExit(f"attacktree: {target} is not a mapping or list")
+    errors: List[str] = []
+    verdicts = doc if isinstance(doc, list) else (doc.get("verdicts") if isinstance(doc.get("verdicts"), list) else None)
+    if isinstance(doc, dict):
+        doc = normalize_acceptance(doc)
+    for v in verdicts or []:
+        if isinstance(v, dict) and set(v) - VERDICT_KEYS:
+            errors.append(f"verdict {v.get('requirement')}: unknown key(s) {', '.join(sorted(set(v) - VERDICT_KEYS))}")
+    text = yaml.safe_dump(order_keys(doc, KEY_ORDER["root"]) if isinstance(doc, dict) else doc, sort_keys=False,
+                          allow_unicode=True, width=110, default_flow_style=False)
+    for e in errors:
+        print(f"ERROR: {e}", file=sys.stderr)
+    if text == original:
+        print(f"formatted: {target} (unchanged)")
+    elif args.check:
+        print(f"would reformat: {target}")
+        return 1
+    else:
+        write_text(target, text)
+        print(f"formatted: {target}")
+    return 1 if errors else 0
+
+
+def cmd_rehash(args: argparse.Namespace) -> int:
+    """Re-record source hashes without touching the tree: for edits that change nothing modelled."""
+    p = get_paths(args)
+    if not p.feature or not p.model.exists():
+        raise SystemExit("attacktree: attack-tree.yaml not found; run the model command first")
+    model = load_model(p.model)
+    records = recorded_sources(model)
+    current = sources_for(p)
+    changed = []
+    for src in current:
+        rec = records.get(src["path"]) or {}
+        state = "unchanged" if rec.get("sha256") == src["sha256"] else ("changed" if rec.get("sha256") else "new")
+        if state != "unchanged":
+            changed.append(src["path"])
+        sections = section_changes(rec, src) if state == "changed" else None
+        print(f"{src['path']}: {state}" + (f" ({', '.join(sections)})" if sections else ""))
+    for gone in sorted(set(records) - {x["path"] for x in current}):
+        changed.append(gone)
+        print(f"{gone}: removed")
+    untracked = [x["path"] for x in current if "sections" in x and not isinstance((records.get(x["path"]) or {}).get("sections"), dict)]
+    if not changed and not untracked:
+        print("rehash: hashes already current")
+        return 0
+    if not changed:
+        print(f"rehash: recording section hashes for {', '.join(untracked)}")
+    if args.dry_run:
+        print("rehash: dry run, nothing written")
+        return 0
+    model.setdefault("attacktree", {})["sources"] = current
+    write_text(p.model, dump_yaml(model))
+    if changed:
+        print(f"rehashed: {p.model} ({', '.join(changed)}). This records that the tree still holds for the edited "
+              "source; if the edit added an asset, actor, entry point, or attack path, re-run the model command instead.")
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    p = get_paths(args)
+    if not p.feature or not p.model.exists():
+        raise SystemExit("attacktree: attack-tree.yaml not found; run the model command first")
+    reqs = index_by_id(load_model(p.model).get("requirements"))
+    if args.requirement not in reqs:
+        raise SystemExit(f"attacktree: {args.requirement} is not a requirement of {p.feature.name}")
+    argv = list(args.argv or [])
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    out, rec = run_record(p, args.requirement, argv, adapter=args.adapter, ci_url=args.ci_url, result=args.result,
+                          keep_output=not args.no_output, timeout=args.timeout)
+    state = "passed" if rec["passed"] else "failed"
+    detail = f" (exit {rec['exit_code']})" if "exit_code" in rec else ""
+    print(f"recorded: {out.relative_to(p.repo).as_posix()} — {args.requirement} {state}{detail}")
+    if rec.get("dirty"):
+        n = rec.get("changed_total", 0)
+        print(f"note: taken on a modified working tree (base {rec.get('commit')}, {n} changed path{'s' if n != 1 else ''}, "
+              f"{rec.get('worktree_digest')}); it stays current only while the tree is identical"
+              + ("; a CI record is current only on a clean tree at its commit" if rec.get("kind") == "ci" else ""),
+              file=sys.stderr)
+    return 0 if rec["passed"] else 1
+
+
+def cmd_baseline(args: argparse.Namespace) -> int:
+    repo = repo_of(args)
+    cfg = load_config(repo)
+    base = configured_baseline(repo, cfg)
+    if base is None:
+        raise SystemExit("attacktree: model.baseline is not configured in attacktree-config.yml")
+    rel = base.relative_to(repo).as_posix() if base.is_relative_to(repo) else str(base)
+    if base.exists() and not args.force:
+        print(f"exists: {rel}")
+    else:
+        model = empty_model(repo.name, f"{repo.name} baseline", cfg.get("profiles") or ["default"], None)
+        model["attacktree"].pop("extends")
+        write_text(base, dump_yaml(model))
+        print(f"created: {rel}")
+    if args.link:
+        for name, d in feature_paths(repo).items():
+            mp = d / MODEL_FILE
+            if not mp.exists():
+                continue
+            m = load_model(mp)
+            if not (m.get("attacktree") or {}).get("extends"):
+                m.setdefault("attacktree", {})["extends"] = os.path.relpath(base, d).replace(os.sep, "/")
+                write_text(mp, dump_yaml(m))
+                print(f"linked: {name}")
     return 0
 
 
@@ -2295,7 +4340,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     cfg = load_config(p.repo)
     enforcement = args.enforcement or cfg.get("enforcement", "warn")
     if args.strict:
-        enforcement = "strict"
+        enforcement = "strict"  # the report must say what the exit code enforces
     findings, metrics = run_checks(p, cfg)
     if args.format == "json":
         text = json.dumps({"findings": [f.as_dict() for f in findings], "metrics": metrics,
@@ -2311,7 +4356,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         sys.stdout.write(text)
     if args.persist and p.security:
         write_text(p.security / "attacktree-check-report.md", report_md(findings, metrics, p, enforcement))
-    return exit_code_for(findings, strict=(enforcement == "strict") or args.strict)
+    return exit_code_for(findings, strict=enforcement == "strict")
 
 
 def cmd_simulate(args: argparse.Namespace) -> int:
@@ -2322,7 +4367,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
     model = load_model(p.model)
     view = merged_view(model, load_baseline(model, p.model))
     scales = _model_scales(model, cfg)
-    errors = schema_validate(model) + reference_errors(view, scales)
+    errors = validation_errors(model, p.model, cfg)
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -2331,8 +4376,8 @@ def cmd_simulate(args: argparse.Namespace) -> int:
         cfg.setdefault("simulation", {})["iterations"] = args.iterations
     if args.seed is not None:
         cfg.setdefault("simulation", {})["seed"] = args.seed
-    apply = [s.strip() for s in (args.apply or "").split(",") if s.strip()]
-    remove = [s.strip() for s in (args.remove or "").split(",") if s.strip()]
+    apply = [x.strip() for x in (args.apply or "").split(",") if x.strip()]
+    remove = [x.strip() for x in (args.remove or "").split(",") if x.strip()]
     sim = simulate(view, cfg, scales, scenario=args.scenario, apply=apply, remove=remove, with_monte_carlo=not args.no_monte_carlo)
     text = json.dumps(sim, indent=2) + "\n" if args.format == "json" else simulation_md(sim, p.feature.name)
     if args.output:
@@ -2364,29 +4409,69 @@ def cmd_converge_apply(args: argparse.Namespace) -> int:
     if not p.feature or not p.model.exists():
         raise SystemExit("attacktree: attack-tree.yaml not found")
     cfg = load_config(p.repo)
-    only = [s.strip() for s in args.only.split(",") if s.strip()] if args.only else None
+    only = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else None
     summary = converge_apply(p, cfg, Path(args.verdicts), args.commit, only)
     if not args.no_render:
         model = load_model(p.model)
         write_text(p.render, render_markdown(model, merged_view(model, load_baseline(model, p.model)), p, cfg))
     print(scoreboard(summary))
-    return 0 if summary["status"] == "CONVERGED" else 1
+    return EXIT_FOR_STATUS[summary["status"]]
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="attacktree", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--repo", help="Repository root (default: auto-detect from cwd)")
-    ap.add_argument("--feature-dir", help="Feature directory (default: SPECIFY_FEATURE, current branch, or newest spec)")
+    repo_help = "Repository root (default: auto-detect from cwd)"
+    feature_help = ("Feature directory (default: SPECIFY_FEATURE_DIRECTORY, .specify/feature.json, SPECIFY_FEATURE, "
+                    "branch name, newest spec)")
+    ap.add_argument("--version", action="version", version=f"attacktree {VERSION} (Python {sys.version.split()[0]}, "
+                    f"PyYAML {yaml.__version__}, built-in schema validation)")
+    ap.add_argument("--repo", help=repo_help)
+    ap.add_argument("--feature-dir", help=feature_help)
+    # The same options after the subcommand; SUPPRESS keeps a value given before it.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--repo", default=argparse.SUPPRESS, help=repo_help)
+    common.add_argument("--feature-dir", default=argparse.SUPPRESS, help=feature_help)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    _add_parser = sub.add_parser
+    sub.add_parser = lambda *a, **k: _add_parser(*a, parents=[common], **k)  # type: ignore[method-assign]
 
     s = sub.add_parser("paths", help="Resolve artifact paths"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_paths)
     s = sub.add_parser("init", help="Create an empty attack tree"); s.add_argument("--project-id"); s.add_argument("--name")
     s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_init)
     s = sub.add_parser("seed", help="Derive assets and candidate goals from an Open Threat Model (OTM) file")
     s.add_argument("--otm", help="OTM file (default: model.otm from the config)"); s.add_argument("--output"); s.set_defaults(fn=cmd_seed)
-    s = sub.add_parser("validate", help="Validate a tree file"); s.add_argument("model"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_validate)
-    s = sub.add_parser("merge", help="Merge an incoming tree into the feature tree"); s.add_argument("--incoming", required=True)
+    s = sub.add_parser("validate", help="Validate a tree file (default: the feature's attack-tree.yaml)")
+    s.add_argument("model", nargs="?"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_validate)
+    s = sub.add_parser("merge", help="Merge an incoming tree into the feature tree")
+    s.add_argument("--incoming", help=f"Default: security/{INCOMING_FILE}, with --patch security/{PATCH_FILE}")
+    s.add_argument("--patch", action="store_true", help="Incoming is a partial document keyed by id (RFC 7396 per entry, optional `append:` and `remove:`)")
+    s.add_argument("--record-sources", action="store_true",
+                   help="With --patch: re-record the source hashes (the patch accounts for their edits)")
     s.add_argument("--dry-run", action="store_true"); s.add_argument("--allow-invalid", action="store_true"); s.set_defaults(fn=cmd_merge)
+    s = sub.add_parser("fmt", help="Normalise an agent-written incoming, patch, or verdicts file (default: the feature's patch, else incoming)")
+    s.add_argument("file", nargs="?"); s.add_argument("--check", action="store_true", help="Exit 1 if the file would change")
+    s.set_defaults(fn=cmd_fmt)
+    s = sub.add_parser("rehash", help="Re-record spec.md/plan.md/OTM hashes after an edit that left the tree valid")
+    s.add_argument("--dry-run", action="store_true"); s.set_defaults(fn=cmd_rehash)
+    s = sub.add_parser("record", help="Run a command once (or record a CI run) and store its outcome as evidence for a requirement")
+    s.add_argument("--requirement", required=True, help="CR-### of the feature")
+    s.add_argument("--adapter", default="auto", help="cargo-mutants | cargo-deny | none | auto (from the command)")
+    s.add_argument("--ci-url", help="URL of the CI run that proves the requirement")
+    s.add_argument("--result", choices=["pass", "fail"], help="Outcome of the CI run (required with --ci-url alone)")
+    s.add_argument("--no-output", action="store_true", help="Store exit code and summary, not stdout/stderr")
+    s.add_argument("--timeout", type=float, help="Seconds before the command is stopped (default: none)")
+    s.add_argument("argv", nargs=argparse.REMAINDER, help="-- <command> [args…]")
+    s.set_defaults(fn=cmd_record)
+    s = sub.add_parser("baseline", help="Create the project baseline at model.baseline")
+    s.add_argument("action", choices=["init"])
+    s.add_argument("--force", action="store_true", help="Overwrite an existing baseline")
+    s.add_argument("--link", action="store_true", help="Set `extends` in every feature tree that has none")
+    s.set_defaults(fn=cmd_baseline)
+    s = sub.add_parser("config", help="check: report ignored or contradictory configuration; show: the effective "
+                       "configuration; restore: bring back the configuration a reinstall backed up")
+    s.add_argument("action", choices=["check", "show", "restore"])
+    s.add_argument("--dry-run", action="store_true", help="With restore: show the difference, write nothing")
+    s.set_defaults(fn=cmd_config)
     s = sub.add_parser("render", help="Render Markdown and the CR block"); s.add_argument("--no-spec", action="store_true")
     s.add_argument("--no-markdown", action="store_true"); s.set_defaults(fn=cmd_render)
     s = sub.add_parser("check", help="Run gap checks"); s.add_argument("--format", choices=["md", "json", "sarif"], default="md")
@@ -2394,7 +4479,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--enforcement", choices=["warn", "strict"]); s.set_defaults(fn=cmd_check)
     s = sub.add_parser("simulate", help="Attack paths, residual risk, choke points, what-if roadmap, Monte Carlo")
     s.add_argument("--format", choices=["md", "json"], default="md"); s.add_argument("--output"); s.add_argument("--persist", action="store_true")
-    s.add_argument("--scenario", choices=["none", "current", "verified", "planned", "all"]); s.add_argument("--apply", help="Comma-separated control ids to add (what-if)")
+    s.add_argument("--scenario", choices=list(SCENARIOS)); s.add_argument("--apply", help="Comma-separated control ids to add (what-if)")
     s.add_argument("--remove", help="Comma-separated control ids to remove (what-if)"); s.add_argument("--iterations", type=int); s.add_argument("--seed", type=int)
     s.add_argument("--no-monte-carlo", action="store_true"); s.set_defaults(fn=cmd_simulate)
     s = sub.add_parser("converge-scan", help="Collect evidence facts per requirement"); s.add_argument("--output"); s.set_defaults(fn=cmd_converge_scan)
@@ -2404,7 +4489,19 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def utf8_streams() -> None:
+    """Reports carry →, —, × and ≥. On Windows a pipe (how agents read the engine) defaults to the ANSI code page,
+    where printing them raises UnicodeEncodeError: write UTF-8 everywhere."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and (getattr(stream, "encoding", "") or "").lower().replace("-", "") != "utf8":
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    utf8_streams()
     args = build_parser().parse_args(argv)
     return args.fn(args)
 

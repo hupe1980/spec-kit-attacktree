@@ -1,5 +1,5 @@
 ---
-description: "AttackTree companion: tag tasks with [CR-###] for every control requirement"
+description: "Generate an actionable, dependency-ordered tasks.md for the feature based on available design artifacts, with every CR-### control requirement tagged on its tasks."
 strategy: append
 ---
 
@@ -7,7 +7,7 @@ strategy: append
 
 If `spec.md` contains a `### Control Requirements` section (between `<!-- attacktree:begin -->` and `<!-- attacktree:end -->`) or `FEATURE_DIR/attack-tree.yaml` exists, treat every `CR-###` there as a requirement that needs buildable work:
 
-- Generate at least one task per `CR-###` that implements the control at the touchpoints named in `attack-tree.yaml` (`controls[].touchpoints`), and one test task that implements its Given/When/Then acceptance scenario (the control's `validation` steps say what the test must exercise).
+- Generate at least one task per `CR-###` that implements the control at the touchpoints named in `attack-tree.yaml` (`controls[].touchpoints`), and one test task that implements its Given/When/Then acceptance scenario (the control's `validation` steps say what the test must exercise), tagged `[CR-###]` as well (check A8 reports a requirement whose tagged tasks include no test task). For a `method: scan`, `simulation` or `ci` requirement, the proof task runs the check and records it (`attacktree.sh record --requirement CR-### -- <command>`); a `ci` requirement then stays `pending-ci` until the CI run after the push is recorded. The test task names the test file path, and tells the implementer to reference the requirement in the test with the feature-qualified marker `<feature-dir>/CR-###` (e.g. `007-agent-assistant/CR-002` in a comment or `@pytest.mark.cr("007-agent-assistant/CR-002")`; in a test name, `test_agent_assistant_cr_002`). CR ids are feature-local, so a bare `CR-002` stops counting as evidence once another feature defines the same number. If `verification.evidence_markers` in `.specify/extensions/attacktree/attacktree-config.yml` is `[]`, or is unset while git ignores `specs/` (`attacktree.sh config show` prints the effective `evidence_markers`), the project keeps planning ids out of tracked files: name the requirement and the test path in the task only, not in the test; the path in the task is the evidence link.
 - Tag those tasks with `[CR-###]` immediately after the story tag (a task serving several requirements uses one tag with a comma list, `[CR-001, CR-003]`); only bracket tags count, a prose mention such as "CR-001 through CR-005" links nothing, e.g. `- [ ] T031 [P] [US1] [CR-002] Filter retrieval by document visibility in src/retrieval/retriever.py`.
 - Order security tasks by the attack tree's roadmap when `FEATURE_DIR/security/attacktree-simulation.md` exists: controls on uncovered choke points and single points of failure first, then quick wins.
 - Place control tasks in the phase of the user story they protect; put cross-cutting ones (sessions, rate limiting, egress, logging) in the Foundational phase.

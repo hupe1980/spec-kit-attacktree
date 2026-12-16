@@ -59,7 +59,7 @@ In a Spec Kit project with the extension [installed](@/docs/installation.md):
 3. **Plan** with `/speckit-plan`, then run `/speckit-attacktree-model --from-plan`. The second pass attaches attacks and controls to the files and components in the plan.
 4. **Simulate** with `/speckit-attacktree-simulate`. Decide which controls to build and set them to `status: planned` in `attack-tree.yaml`.
 5. **Generate tasks** with `/speckit-tasks`, then run `/speckit-attacktree-check` to confirm every control requirement has a task.
-6. **Implement** with `/speckit-implement`, then run `/speckit-attacktree-converge`. The agent judges each requirement from the evidence and records the verdicts. Gaps become new tasks in `tasks.md`.
+6. **Implement** with `/speckit-implement`, then run `/speckit-attacktree-converge`. The agent judges each requirement from the evidence and records the verdicts. Gaps become new tasks in `tasks.md`. Tests reference a requirement with the qualified marker `<feature-dir>/CR-###`, such as `001-agent-assistant/CR-002` in a comment. Converge exits `3` (`PENDING CI`) when only CI-proven requirements wait for their first CI run after the push.
 
 Repeat steps 5 and 6 until converge reports `CONVERGED`.
 

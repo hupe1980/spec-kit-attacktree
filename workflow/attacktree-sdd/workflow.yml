@@ -2,7 +2,7 @@ schema_version: "1.0"
 workflow:
   id: "attacktree-sdd"
   name: "Attack-Tree-Driven SDD Cycle"
-  version: "0.1.0"
+  version: "0.2.0"
   author: "hupe1980"
   description: "specify → attack tree → plan → attack tree (plan pass) → simulate → tasks → check → implement → control converge → converge, with review gates"
 

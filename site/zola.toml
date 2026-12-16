@@ -41,11 +41,11 @@ truncate_content_length = 6000
 [extra]
 repo = "https://github.com/hupe1980/spec-kit-attacktree"
 repo_branch = "main"
-version = "0.1.0"
+version = "0.2.0"
 author = "hupe1980"
 license = "MIT"
 og_image = "img/og.png"
-install = "specify extension add attacktree --from https://github.com/hupe1980/spec-kit-attacktree/archive/refs/tags/v0.1.0.zip"
+install = "specify extension add attacktree --from https://github.com/hupe1980/spec-kit-attacktree/archive/refs/tags/v0.2.0.zip"
 docs_groups = ["Get started", "Concepts", "Guides", "Reference", "Project"]
 nav = [
   { name = "Docs", path = "@/docs/_index.md" },

@@ -3,11 +3,12 @@
 # Edit and commit it; every key is optional and shown with its default.
 # Local overrides: attacktree-config.local.yml (gitignored).
 # Environment overrides: SPECKIT_ATTACKTREE_ENFORCEMENT, SPECKIT_ATTACKTREE_PROFILES, SPECKIT_ATTACKTREE_SCENARIO.
+# `attacktree.sh config check` reports unknown, removed, and mistyped keys; `check` reports them as A17.
 # Reference: https://hupe1980.github.io/spec-kit-attacktree/docs/configuration/
 
 # Profiles supply the capability scales, complexity levels, control effect levels, impact classes,
 # the risk matrix, and proposal libraries (attack vectors with CAPEC ids, controls with ASVS ids).
-# Available in v0.1: default, agentic. The first profile that declares `scales` wins.
+# Available: default, agentic. The first profile that declares `scales` wins.
 profiles:
   - default
   # - agentic   # add for LLM and agent features: zones, agentic vectors and controls
@@ -24,6 +25,7 @@ risk:
   #   current  → implemented + verified      (default; what exists today)
   #   verified → verified only               (what converge uses: evidence, not claims)
   #   planned  → current + planned           (what-if for the roadmap)
+#   all      → every control not rejected  (what A6 uses: is any control on the path at all?)
   scenario: current
   # Attack-path enumeration cap per goal; larger trees are truncated and flagged
   max_paths: 200
@@ -51,11 +53,18 @@ model:
   diagram: mermaid          # mermaid | none
 
 verification:
-  # Optional evidence runner executed by converge (empty = locate evidence only)
+  # Command converge runs once, from the repository root, to see tests pass (empty = locate evidence only).
+  # Cargo: tests behind `required-features` or #[cfg(feature = "…")] run only when the features are on,
+  # e.g. "cargo test --locked --all-features"; converge-scan notes evidence gated on a feature.
   test_command: ""
-  # Scanner or micro-simulation outputs that converge may cite as evidence (never as judgment)
-  scanners: []
-  # How tests reference requirements (substring searched in test files)
-  evidence_markers: ["CR-"]
-  # Directories searched for evidence
-  test_dirs: [tests, test, spec, __tests__]
+  # How tests reference requirements. Unset: ["CR-"], or [] while git ignores specs/ (planning ids then stay
+  # out of tracked code). CR ids are feature-local: where several features define the same id, qualify the
+  # marker in the test, e.g. 007-agent-assistant/CR-001. With [], evidence comes from test paths named in
+  # [CR-###] tasks and requirements[].evidence, and remediation tasks ask to name the test path.
+  # Scanner and micro-simulation runs are evidence through `attacktree.sh record --requirement CR-### -- <command>`.
+  # evidence_markers: ["CR-"]
+  # Directories searched for evidence, as paths from the repository root (fuzz targets and benchmarks count).
+  test_dirs: [tests, test, spec, __tests__, fuzz, benches]
+  # Test files outside test_dirs, matched on the file name. The #[cfg(test)] part of every Rust source is
+  # searched too. Default:
+  # test_patterns: ["*.test.*", "*.spec.*", "*_test.*", "*_tests.*", "test_*.*", "*_spec.*", "*Test.*", "*Tests.*"]

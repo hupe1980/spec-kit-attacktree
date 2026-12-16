@@ -10,8 +10,19 @@ attacktree:
   - agentic
   sources:
   - path: spec.md
+    sections:
+      Assumptions: 37bb1a3489192c99
+      'Feature Specification: RAG Assistant': 4fbdcabbe89cd018
+      Requirements: e3b0c44298fc1c14
+      Requirements › Functional Requirements: ff0ca61360f4ae47
+      Requirements › Key Entities: c54767f0ff93ce31
+      Success Criteria: e3b0c44298fc1c14
+      Success Criteria › Measurable Outcomes: 5d88272589e6d461
+      User Scenarios & Testing: e3b0c44298fc1c14
+      'User Scenarios & Testing › User Story 1 - Ask a question (Priority: P1)': 05b9f62d00dde1ad
+      'User Scenarios & Testing › User Story 2 - Open a ticket (Priority: P2)': 1c5ce114c5686456
     sha256: d5ecdc742013de2ab11f4d5951feec251c7f9a576e1d4069b31117a55721e51d
-  version: '0.1'
+  version: '0.2'
 project:
   id: 001-agent-assistant
   name: Agent Assistant

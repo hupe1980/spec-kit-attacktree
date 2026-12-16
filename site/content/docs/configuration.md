@@ -37,6 +37,18 @@ Exactly three are recognised:
 
 Other nested keys cannot be set from the environment; use the local override file.
 
+## Checking the configuration
+
+A key the engine does not know has no effect, so a typo silently changes nothing. Check A17 reports configuration problems in every check run, `paths` prints them as `CONFIG_WARNINGS`, and three subcommands work on the file directly:
+
+```bash
+attacktree.sh config check            # unknown, removed, or mistyped keys, invalid values, a missing baseline, a reset file
+attacktree.sh config show             # the effective configuration, defaults filled in
+attacktree.sh config restore --dry-run  # the backup Spec Kit kept on reinstall, compared with the live file
+```
+
+`specify extension add` on an installed extension replaces the configuration with the template and keeps the previous file under `.specify/extensions/.backup/attacktree/`. A17 reports that as MEDIUM when the backup differs; `config restore` brings it back. The comparison ignores line endings.
+
 ## Keys
 
 ### `profiles`
@@ -124,8 +136,8 @@ model:
 
 | Key | Default | Effect |
 |---|---|---|
-| `baseline` | `.specify/memory/attack-tree.yaml` | Project-level tree inherited by each new feature tree for shared actors, assets, controls, and decisions. Read at `init` only, silently skipped when absent. |
-| `otm` | `""` (off) | Path, relative to the feature directory or the repository, of an Open Threat Model file that `seed` reads, A13 links against, and A11 hashes. Empty disables OTM interop. |
+| `baseline` | `.specify/memory/attack-tree.yaml` | Project-level tree inherited by each new feature tree for shared actors, assets, controls, and decisions. Read at `init`. When it does not exist, feature trees get `extends: null` and A17 says so; `attacktree.sh baseline init --link` creates it and links existing trees, or set `baseline: null`. |
+| `otm` | `""` (off) | Relative path (A17 rejects an absolute one), from the feature directory or the repository, of an Open Threat Model file that `seed` reads, A13 links against, and A11 hashes. Empty disables OTM interop. |
 | `write_requirements_to_spec` | `true` | Publishes the `CR-###` block into `spec.md` between the `attacktree` markers. `render --no-spec` overrides it for one run. |
 | `render_markdown` | `true` | Writes `attack-tree.md`. `render --no-markdown` overrides it for one run. |
 | `diagram` | `mermaid` | `mermaid` embeds one flowchart per goal in `attack-tree.md`; `none` omits them. |
@@ -135,16 +147,16 @@ model:
 ```yaml
 verification:
   test_command: ""
-  scanners: []
-  evidence_markers: ["CR-"]
-  test_dirs: [tests, test, spec, __tests__]
+  # evidence_markers: ["CR-"]
+  test_dirs: [tests, test, spec, __tests__, fuzz, benches]
+  # test_patterns: ["*.test.*", "*.spec.*", "*_test.*", "*_tests.*", "test_*.*", "*_spec.*", "*Test.*", "*Tests.*"]
 ```
 
 | Key | Default | Consumed by | Effect |
 |---|---|---|---|
-| `test_dirs` | `[tests, test, spec, __tests__]` | engine | Directories walked when collecting evidence. |
-| `evidence_markers` | `["CR-"]` | engine | Substrings searched in those files to tie a test to a requirement (`CR-001`, `CR_001`, `CR001` all match). |
-| `test_command` | `""` | agent | The command converge runs, once, when it is invoked with `--run-tests`. Without the flag nothing is executed even if a command is configured. |
-| `scanners` | `[]` | agent | Scanner or micro-simulation outputs converge may cite as evidence, recorded with `method: scan` or `simulation`. Never as a verdict on its own. |
+| `test_dirs` | `[tests, test, spec, __tests__, fuzz, benches]` | engine | Directories, as paths from the repository root, searched for evidence. Files are listed with `git ls-files`, so ignored files never count. |
+| `test_patterns` | see above | engine | File-name patterns for colocated tests outside `test_dirs`. The `#[cfg(test)]` part of every Rust source counts too. |
+| `evidence_markers` | unset | engine | Prefixes that tie a test to a requirement (`CR-001`, `CR_001`, `cr_001` all match; qualify them as `<feature-dir>/CR-001`). Unset means `["CR-"]`, or `[]` while git ignores `specs/`. `[]` turns marker evidence off: evidence then comes from test paths named in `[CR-###]` tasks and `requirements[].evidence`. |
+| `test_command` | `""` | agent | The command converge runs, once, when it is invoked with `--run-tests`. Without the flag nothing is executed even if a command is configured. For Cargo, enable the features gated evidence needs (`cargo test --all-features`). |
 
-The engine never executes `test_command` or `scanners`; `converge-scan` echoes them under `config.verification`, and the converge command prompt decides what to run. Running anything is opt-in: without `--run-tests`, converge reads artifacts and runs nothing.
+The engine never executes `test_command`; `converge-scan` echoes it under `config.verification`, and the converge command prompt decides what to run. Running anything is opt-in: without `--run-tests`, converge reads artifacts and runs nothing. Scanner, mutation-testing, micro-simulation, and CI runs become evidence through `attacktree.sh record` (see [Verification](@/docs/evidence.md#requirements-proven-by-a-run)); `verification.scanners` was removed in 0.2.0, and A17 reports it if it is still set.

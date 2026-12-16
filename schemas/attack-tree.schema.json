@@ -4,10 +4,12 @@
   "title": "AttackTree attack tree",
   "description": "Canonical, machine-readable attack tree of one Spec Kit feature: threat actors, attack goals with impact, an AND/OR node tree with attack vectors at the leaves, security controls, CR-### control requirements, verification history, and risk decisions. Reference integrity and tree structure are enforced by the engine (check A2), not by this schema.",
   "type": "object",
+  "additionalProperties": false,
   "required": ["attacktree", "project"],
   "properties": {
     "attacktree": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["version"],
       "properties": {
         "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+$" },
@@ -18,10 +20,16 @@
           "type": "array",
           "items": {
             "type": "object",
+            "additionalProperties": false,
             "required": ["path", "sha256"],
             "properties": {
               "path": { "type": "string" },
-              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "sections": {
+                "type": "object",
+                "description": "Short hash per Markdown heading, so drift reports name the changed sections",
+                "additionalProperties": { "type": "string" }
+              }
             }
           }
         },
@@ -30,6 +38,7 @@
           "description": "Spec entities or OTM threats deliberately left out of the tree, with the reason",
           "items": {
             "type": "object",
+            "additionalProperties": false,
             "required": ["entity", "reason"],
             "properties": {
               "entity": { "type": "string", "minLength": 1 },
@@ -41,6 +50,7 @@
     },
     "project": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["id", "name"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
@@ -53,6 +63,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "name"],
         "properties": {
           "id": { "$ref": "#/$defs/actorId" },
@@ -61,6 +72,7 @@
           "archetype": { "type": "string" },
           "capabilities": {
             "type": "object",
+            "additionalProperties": false,
             "properties": {
               "skill": { "enum": ["novice", "intermediate", "advanced", "expert"] },
               "resources": { "enum": ["minimal", "moderate", "substantial", "extensive"] },
@@ -79,6 +91,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "name"],
         "properties": {
           "id": { "$ref": "#/$defs/assetId" },
@@ -94,6 +107,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "name", "impact"],
         "properties": {
           "id": { "$ref": "#/$defs/goalId" },
@@ -123,6 +137,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "name", "parent"],
         "properties": {
           "id": { "$ref": "#/$defs/nodeId" },
@@ -134,6 +149,7 @@
           "attack": {
             "type": "object",
             "description": "Present on leaves only: the attack vector",
+            "additionalProperties": false,
             "properties": {
               "actors": { "type": "array", "items": { "$ref": "#/$defs/actorId" } },
               "complexity": { "enum": ["trivial", "low", "medium", "high", "extreme"] },
@@ -160,6 +176,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "name", "nodes"],
         "properties": {
           "id": { "$ref": "#/$defs/controlId" },
@@ -187,6 +204,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "statement", "controls"],
         "properties": {
           "id": { "$ref": "#/$defs/crId" },
@@ -197,6 +215,7 @@
             "type": "array",
             "items": {
               "type": "object",
+              "additionalProperties": false,
               "required": ["given", "when", "then"],
               "properties": {
                 "given": { "type": "string" },
@@ -205,7 +224,16 @@
               }
             }
           },
-          "tasks": { "type": "array", "items": { "type": "string", "pattern": "^T[0-9]{3,}$" } },
+          "method": {
+            "enum": ["test", "review", "scan", "simulation", "ci", "manual"],
+            "description": "How the requirement is proven. scan, simulation, and ci are decided by a passing record under security/records/ (attacktree.sh record); default test"
+          },
+          "evidence": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "description": "Test paths (path or path::name) the feature names as this requirement's evidence"
+          },
+          "tasks": { "type": "array", "items": { "type": "string", "pattern": "^T[0-9]{3,}[a-z]?$" } },
           "notes": { "type": "string" }
         }
       }
@@ -214,19 +242,23 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "requirement", "method", "evidence", "result"],
         "properties": {
           "id": { "type": "string", "pattern": "^verification\\.[a-z0-9.-]+$" },
           "requirement": { "$ref": "#/$defs/crId" },
-          "method": { "enum": ["test", "review", "scan", "simulation", "manual", "evidence"] },
+          "method": { "enum": ["test", "review", "scan", "simulation", "ci", "manual", "evidence"] },
           "evidence": { "type": "string", "minLength": 1 },
-          "result": { "enum": ["pass", "fail", "partial", "inconclusive"] },
-          "verdict": { "enum": ["verified", "implemented-unverified", "partial", "missing"] },
+          "result": { "enum": ["pass", "fail", "partial", "inconclusive", "pending"] },
+          "verdict": { "enum": ["verified", "pending-ci", "implemented-unverified", "partial", "missing"] },
           "bypass_rate": { "type": "integer", "minimum": 0, "maximum": 100 },
           "justification": { "type": "string" },
           "verified_at": { "type": "string" },
           "verified_by": { "type": "string" },
-          "commit": { "type": "string" }
+          "commit": { "type": "string" },
+          "worktree": { "enum": ["clean", "modified"], "description": "Whether the verdict was judged on uncommitted changes" },
+          "worktree_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "evidence_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the cited evidence file when the verdict was recorded" }
         }
       }
     },
@@ -234,6 +266,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "target", "status", "owner", "rationale", "expires"],
         "properties": {
           "id": { "type": "string", "pattern": "^decision\\.[a-z0-9.-]+$" },
@@ -258,6 +291,7 @@
     "crId": { "type": "string", "pattern": "^CR-[0-9]{3,}$" },
     "links": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "threats": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Threat ids as they appear in the OTM file" },
         "mitigations": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Mitigation ids as they appear in the OTM file" }

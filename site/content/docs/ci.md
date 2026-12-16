@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: hupe1980/spec-kit-attacktree@v0.1.0
+      - uses: hupe1980/spec-kit-attacktree@v0.2.0
         with:
           feature-dir: specs/007-agent-assistant
 ```
@@ -32,7 +32,7 @@ The action runs the checks, uploads the findings to code scanning under the `att
 
 | Input | Default | Effect |
 |---|---|---|
-| `feature-dir` | auto-detect | Feature directory; otherwise `SPECIFY_FEATURE`, the branch name, or the newest spec. |
+| `feature-dir` | auto-detect | Feature directory; otherwise `SPECIFY_FEATURE_DIRECTORY`, `.specify/feature.json`, `SPECIFY_FEATURE`, the branch name, or the newest spec. |
 | `format` | `md` | Check report format in the log: `md` or `json`. |
 | `strict` | `false` | Also fail on MEDIUM findings. |
 | `scenario` | `current` | Control statuses the simulation counts: `none`, `current`, `verified`, `planned`, or `all`. |
@@ -70,4 +70,4 @@ Check A9, a requirement without verification, follows implementation progress. I
 
 ## Code scanning
 
-With `upload-sarif`, findings appear in the repository's **Security → Code scanning** tab and as annotations on the pull request, with rule IDs `A1` to `A16`, the file, and a recommendation.
+With `upload-sarif`, findings appear in the repository's **Security → Code scanning** tab and as annotations on the pull request, with rule IDs `A1` to `A18`, the file and line, and a recommendation.

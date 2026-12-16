@@ -4,7 +4,11 @@ import pytest
 import yaml
 
 
+from conftest import materialize_evidence
+
+
 def write_verdicts(feature: Path, verdicts):
+    materialize_evidence(feature.parent.parent, verdicts)
     vf = feature / "security" / "attacktree-verdicts.yaml"
     vf.parent.mkdir(exist_ok=True)
     vf.write_text(yaml.safe_dump({"verdicts": verdicts}), encoding="utf-8")
@@ -168,7 +172,8 @@ def test_unhashed_sources_block_convergence(engine, agent_repo, agent_feature):
         {"requirement": rid, "verdict": "verified", "method": "test", "evidence": f"tests/x.py::{rid}", "result": "pass"}
         for rid in ("CR-001", "CR-002", "CR-003", "CR-004", "CR-005")])
     summary = engine.converge_apply(paths, cfg, vf, commit="x")
-    assert summary["status"] == "NOT CONVERGED" and any("never hashed" in d for d in summary["drift"])
+    assert summary["status"] == "NOT CONVERGED" and all(d["never_hashed"] for d in summary["drift_details"])
+    assert summary["drift"] == ["plan.md", "spec.md"] or set(summary["drift"]) == {"plan.md", "spec.md"}
 
 
 def test_a12_fires_when_verified_status_is_claimed_without_evidence(engine, agent_repo, agent_feature):
